@@ -14,33 +14,48 @@ const SAVE_TEMP_SUFFIX: &str = ".tmp";
 pub struct Tab {
     pub id: u64,
     pub name: String,
+    filename: String,
     pub content: TabContent
 }
 
 impl Tab {
     pub fn new(id: u64, name: String, password: Option<String>) -> Result<Self, AppError> {
-        let path = Tab::path(&name)?;
-        if path.exists() {
-            return Err(AppError::FileAlreadyExist);
+        let filename = format!("{name}.txt");
+        if !state::is_note_filename(&filename) {
+            return Err(AppError::internal("Invalid note filename"));
         }
-
-        File::create(path)?;
-
+        let path = state::docs_path()?.join(&filename);
+        match File::options().write(true).create_new(true).open(path) {
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(AppError::FileAlreadyExist);
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(Tab {
             id,
             name,
+            filename,
             content: TabContent::new(password)?
         })
     }
 
-    pub fn load(id: u64, name: impl AsRef<str>) -> Result<Self, AppError> {
-        let path = Tab::path(&name)?;
+    pub fn load(id: u64, path: &Path) -> Result<Self, AppError> {
+        let filename = path.file_name().and_then(|name| name.to_str())
+            .ok_or_else(|| AppError::internal("Invalid note filename"))?;
+        let name = path.file_stem().and_then(|name| name.to_str())
+            .ok_or_else(|| AppError::internal("Invalid note filename"))?;
         let mut file = File::open(path)?;
         Ok(Tab {
             id,
-            name: name.as_ref().to_string(),
+            name: name.to_string(),
+            filename: filename.to_string(),
             content: TabContent::read(&mut file)?
         })
+    }
+
+    pub(super) fn file_name(&self) -> &str {
+        &self.filename
     }
 
     pub fn update(&mut self, another: &Tab) {
@@ -48,14 +63,14 @@ impl Tab {
     }
 
     pub fn open(&mut self) -> Result<(), AppError> {
-        let path = Tab::path(&self.name)?;
+        let path = self.path()?;
         let mut file = File::open(path)?;
         self.content = self.content.open(&mut file)?;
         Ok(())
     }
 
     pub(super) fn save(&self) -> Result<(), AppError> {
-        self.save_to(&Tab::path(&self.name)?)
+        self.save_to(&self.path()?)
     }
 
     fn save_to(&self, path: &Path) -> Result<(), AppError> {
@@ -74,7 +89,11 @@ impl Tab {
 
         let result = written.and_then(|()| {
             // An already-open note may have been moved or deleted since it was loaded.
-            fs::symlink_metadata(path)?;
+            let metadata = fs::symlink_metadata(path)?;
+            if !state::is_regular_file(&metadata) {
+                return Err(AppError::internal("The note is not a regular file"));
+            }
+            state::preserve_permissions(path, &saving_path, &metadata)?;
             // A same-directory rename replaces the destination in one operation, including on Windows.
             fs::rename(&saving_path, path)?;
             Ok(())
@@ -88,8 +107,8 @@ impl Tab {
     pub fn remove(&self) -> Result<PathBuf, AppError> {
         self.save()?;
 
-        let path = Tab::path(&self.name)?;
-        let del_path = Tab::del_path(&self.name)?;
+        let path = self.path()?;
+        let del_path = self.del_path()?;
 
         fs::rename(&path, &del_path)?;
 
@@ -103,26 +122,17 @@ impl Tab {
         }
     }
 
-    fn path(name: impl AsRef<str>) -> Result<PathBuf, AppError> {
-        Ok(state::docs_path()?
-            .join(name.as_ref())
-            .with_extension("txt"))
+    fn path(&self) -> Result<PathBuf, AppError> {
+        Ok(state::docs_path()?.join(&self.filename))
     }
 
-    pub(super) fn is_save_temp(path: &Path) -> bool {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix(SAVE_TEMP_PREFIX))
-            .and_then(|name| name.strip_suffix(SAVE_TEMP_SUFFIX))
-            .is_some_and(|id| Uuid::parse_str(id).is_ok())
-    }
-
-    fn del_path(name: impl AsRef<str>) -> Result<PathBuf, AppError> {
+    fn del_path(&self) -> Result<PathBuf, AppError> {
+        let live = self.path()?;
+        let stem = live.file_stem().and_then(|name| name.to_str())
+            .ok_or_else(|| AppError::internal("Invalid note filename"))?;
         let mut index = 0;
         loop {
-            let path = state::docs_path()?
-                .join(name.as_ref())
-                .with_extension(format!("{}.del.txt", index));
+            let path = live.with_file_name(format!("{stem}.{index}.del.txt"));
 
             if !path.exists() {
                 return Ok(path);
@@ -161,6 +171,7 @@ mod tests {
         let tab = Tab {
             id: 1,
             name: "note".to_string(),
+            filename: "note.txt".to_string(),
             content: TabContent::Clear { text: "new note".to_string() },
         };
 
@@ -203,6 +214,7 @@ mod tests {
         let tab = Tab {
             id: 1,
             name: "note".to_string(),
+            filename: "note.txt".to_string(),
             content: TabContent::Closed { password: PasswordText::new() },
         };
 

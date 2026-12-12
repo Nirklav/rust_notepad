@@ -58,14 +58,12 @@ impl AppState {
     }
 
     pub fn restore_backup(&mut self) -> Result<(), AppError> {
-        self.tabs.save()?;
-
+        let docs_path = state::docs_path()?;
         let mut backup = Backup::google_drive()?;
         let names = (&self.config.backup_folder, &self.config.backup_file);
-        let docs_path = state::docs_path()?;
-        backup.restore(names, &docs_path)?;
+        let restore = backup.prepare_restore(names, &docs_path)?;
 
-        self.tabs.reload()?;
-        Ok(())
+        self.tabs.save()?;
+        restore.publish(|| self.tabs.reload(&docs_path))
     }
 }

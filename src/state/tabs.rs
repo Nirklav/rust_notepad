@@ -1,6 +1,7 @@
 use std::{fs, collections};
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
+use std::path::Path;
 use druid::Data;
 use druid::im::{HashMap, Vector};
 use crate::state;
@@ -16,7 +17,20 @@ pub struct Tabs {
 
 impl Tabs {
     pub fn load() -> Result<Self, AppError> {
-        let (rev, tabs) = Self::load_tabs()?;
+        let docs_path = state::docs_path()?;
+        match Self::load_from(&docs_path) {
+            Err(AppError::Io(error)) if error.kind() == io::ErrorKind::NotFound && !docs_path.exists() => {
+                fs::create_dir(&docs_path)?;
+                let mut file = File::create(docs_path.join("text.txt"))?;
+                write!(file, "New text")?;
+                Self::load_from(&docs_path)
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) fn load_from(docs_path: &Path) -> Result<Self, AppError> {
+        let (rev, tabs) = Self::load_tabs(docs_path)?;
         Ok(Tabs {
             tabs: HashMap::from(tabs),
             to_remove: Vector::new(),
@@ -24,13 +38,13 @@ impl Tabs {
         })
     }
 
-    pub fn reload(&mut self) -> Result<(), AppError> {
-        let (_, tabs) = Self::load_tabs()?;
+    pub fn reload(&mut self, docs_path: &Path) -> Result<(), AppError> {
+        let (_, tabs) = Self::load_tabs(docs_path)?;
 
         for (_, loaded_tab) in tabs {
             let pair = self.tabs
                 .iter_mut()
-                .find(|p| p.1.name == loaded_tab.name);
+                .find(|p| p.1.file_name() == loaded_tab.file_name());
 
             if let Some((_, tab)) = pair {
                 tab.update(&loaded_tab);
@@ -43,32 +57,14 @@ impl Tabs {
         Ok(())
     }
 
-    fn load_tabs() -> Result<(u64, collections::HashMap::<u64, Tab>), AppError> {
-        let mut tabs = collections::HashMap::<u64, Tab>::new();
+    fn load_tabs(docs_path: &Path) -> Result<(u64, collections::HashMap<u64, Tab>), AppError> {
+        let mut tabs = collections::HashMap::new();
         let mut rev = 0;
-        let docs_path = state::docs_path()?;
-        let docs = match state::docs(&docs_path) {
-            Ok(p) => p,
-            Err(_) => {
-                fs::create_dir(&docs_path)?;
-                let mut file = File::create(docs_path.join("text.txt"))?;
-                write!(file, "New text")?;
-                state::docs(&docs_path)?
-            }
-        };
-
-        for path in docs {
-            if path.is_file() {
-                let name = path
-                    .file_stem().ok_or(AppError::internal("Not a file"))?
-                    .to_str().ok_or(AppError::internal("Invalid file name"))?;
-
-                rev += 1;
-                let tab = Tab::load(rev, &name)?;
-                tabs.insert(tab.id, tab);
-            }
+        for path in state::docs(docs_path)? {
+            rev += 1;
+            let tab = Tab::load(rev, &path)?;
+            tabs.insert(tab.id, tab);
         }
-
         Ok((rev, tabs))
     }
 

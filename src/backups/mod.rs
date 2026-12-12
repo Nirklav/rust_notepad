@@ -2,10 +2,11 @@ use std::fs;
 use std::fs::File;
 use std::io::copy;
 use std::path::{Path, PathBuf};
-use zip::{ZipArchive, ZipWriter};
+use zip::ZipWriter;
 use crate::{AppError, exe_directory, GoogleDrive};
 
 pub mod google_drive;
+mod restore;
 
 pub trait BackupStorage {
     fn save<'a, 'b>(&mut self, names: Names<'a, 'b>, file: &Path) -> Result<(), AppError>;
@@ -48,26 +49,12 @@ impl <S: BackupStorage> Backup<S> {
         Ok(())
     }
 
-    pub fn restore<'a, 'b>(&mut self, names: impl Into<Names<'a, 'b>>, folder: impl AsRef<Path>) -> Result<(), AppError> {
-        let names = names.into();
-        let folder = folder.as_ref();
-        let archive_file_path = self.temp_file_path()?;
-        {
-            self.storage.restore(names, &archive_file_path)?;
-
-            let archive_file = File::open(&archive_file_path)?;
-            let mut archive = ZipArchive::new(archive_file)?;
-
-            for i in 0..archive.len() {
-                let mut source_file = archive.by_index(i)?;
-                let destination_file_path = folder.join(source_file.name());
-                let mut destination_file = File::create(&destination_file_path)?;
-                copy(&mut source_file, &mut destination_file)?;
-            }
-        }
-
-        fs::remove_file(&archive_file_path)?;
-        Ok(())
+    pub fn prepare_restore<'a, 'b>(
+        &mut self,
+        names: impl Into<Names<'a, 'b>>,
+        folder: &Path,
+    ) -> Result<restore::PreparedRestore, AppError> {
+        restore::prepare(folder, |archive| self.storage.restore(names.into(), archive))
     }
 
     fn extract_file_name(path: &Path) -> Result<&str, AppError> {

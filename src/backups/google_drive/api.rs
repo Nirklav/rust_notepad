@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use reqwest::header;
 use reqwest::blocking::multipart::{Form, Part};
@@ -123,18 +122,16 @@ impl GoogleDrive {
 
     pub fn download_file(&mut self, file_id: &Id, file_path: &Path) -> Result<(), AppError> {
         self.refresh_access_token()?;
-
-        let mut file = File::create(file_path)?;
         let url = format!("https://www.googleapis.com/drive/v3/files/{}?alt=media", file_id);
-        let resp = self.client
+        let mut resp = self.client
             .get(url)
             .bearer_auth(self.credentials.access_token())
             .send()?;
 
         Self::assert_success(&resp)?;
 
-        let bytes = resp.bytes()?;
-        file.write(&bytes)?;
+        let mut file = File::options().write(true).create_new(true).open(file_path)?;
+        resp.copy_to(&mut file)?;
         Ok(())
     }
 }
