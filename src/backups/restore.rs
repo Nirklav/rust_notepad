@@ -130,7 +130,7 @@ fn stage_archive(archive_path: &Path, incoming: &Path) -> Result<Vec<String>, Ap
         }
         destination.sync_all()?;
         drop(destination);
-        TabContent::read(&mut File::open(&path)?)?;
+        TabContent::validate_backup(&mut File::open(&path)?)?;
         names.push(name);
     }
     Ok(names)

@@ -1,6 +1,5 @@
 use druid::{FontDescriptor, WidgetExt, Data, FontFamily, Widget};
 use druid::widget::{Button, Flex, Label, MainAxisAlignment, SizedBox, TabInfo, TabsPolicy, TextBox, ViewSwitcher};
-use crate::error::AppError;
 use crate::state::tab::Tab;
 use crate::state::tabs::Tabs;
 use crate::ui::lens::tab_state_to_password_lens::TabStateToPasswordLens;
@@ -39,8 +38,8 @@ impl TabsDynamicPolicy {
             .with_spacer(5.0)
             .with_child(SizedBox::new(Button::new("Ok")
                 .on_click(|ctx, tab: &mut Tab, _env| {
-                    if let Err(AppError::InvalidPassword) = tab.open() {
-                        ctx.new_window(windows::information_window::new("Invalid password"));
+                    if let Err(error) = tab.open() {
+                        ctx.new_window(windows::information_window::new(error.to_string()));
                     }
                 }))
                 .width(50.0)

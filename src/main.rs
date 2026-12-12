@@ -8,6 +8,7 @@ mod error;
 mod windows;
 mod delegate;
 mod aes;
+mod encrypted_note;
 mod hash;
 mod gen;
 mod backups;

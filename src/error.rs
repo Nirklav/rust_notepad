@@ -14,6 +14,16 @@ pub enum AppError {
     FileAlreadyExist,
     #[error("Invalid password")]
     InvalidPassword,
+    #[error("Invalid or truncated encrypted note")]
+    InvalidEncryptedNote,
+    #[error("Unsupported encrypted note version")]
+    UnsupportedEncryptedNoteVersion,
+    #[error("Incorrect password or damaged encrypted note")]
+    NoteAuthenticationFailed,
+    #[error("Could not derive the encrypted note key")]
+    NoteKeyDerivationFailed,
+    #[error("Could not encrypt the note")]
+    NoteEncryptionFailed,
     #[error("Backup file not found")]
     BackupNotFound,
     #[error("Io error: {0}")]

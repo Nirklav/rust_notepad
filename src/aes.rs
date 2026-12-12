@@ -1,51 +1,100 @@
-use std::io::{Read, Write};
-use crypto::aes::KeySize;
-use crypto::blockmodes::PkcsPadding;
-use crypto::buffer::{BufferResult, ReadBuffer, RefReadBuffer, RefWriteBuffer, WriteBuffer};
-use crypto::symmetriccipher::{Decryptor, Encryptor, SymmetricCipherError};
+use std::io::{self, Read};
+
+use crypto::aes::{cbc_decryptor, KeySize};
+use crypto::blockmodes::NoPadding;
+use crypto::buffer::{ReadBuffer, RefReadBuffer, RefWriteBuffer, WriteBuffer};
+use zeroize::Zeroizing;
+
 use crate::error::AppError;
 
-pub enum Aes {
-    Encryptor(Box<dyn Encryptor + 'static>),
-    Decryptor(Box<dyn Decryptor + 'static>),
+const BLOCK_LEN: usize = 16;
+
+// AES-CBC is used only to read legacy notes.
+pub fn decrypt(
+    input: &mut impl Read,
+    iv: &[u8; BLOCK_LEN],
+    key: &[u8; 32],
+) -> Result<String, AppError> {
+    let mut decryptor = cbc_decryptor(KeySize::KeySize256, key, iv, NoPadding);
+    let mut ciphertext = [0; BLOCK_LEN];
+    let mut scratch = Zeroizing::new([0; 2 * BLOCK_LEN]);
+    let mut plaintext = Zeroizing::new(Vec::new());
+    let mut saw_block = false;
+
+    loop {
+        let mut filled = 0;
+        while filled < ciphertext.len() {
+            match input.read(&mut ciphertext[filled..]) {
+                Ok(0) => break,
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let eof = filled == 0;
+        if filled < BLOCK_LEN && (!eof || !saw_block) {
+            return Err(AppError::InvalidEncryptedNote);
+        }
+        saw_block = true;
+        let mut input_buffer = RefReadBuffer::new(&ciphertext[..filled]);
+        let mut output_buffer = RefWriteBuffer::new(&mut *scratch);
+        decryptor.decrypt(&mut input_buffer, &mut output_buffer, eof)?;
+        if input_buffer.remaining() != 0 {
+            return Err(AppError::InvalidEncryptedNote);
+        }
+        plaintext.extend_from_slice(output_buffer.peek_read_buffer().peek_remaining());
+        if eof {
+            break;
+        }
+    }
+
+    std::str::from_utf8(strip_padding(&plaintext)?)
+        .map(str::to_owned)
+        .map_err(|_| AppError::InvalidEncryptedNote)
 }
 
-impl Aes {
-    pub fn encryptor(iv: &[u8], key: &[u8]) -> Self {
-        Aes::Encryptor(crypto::aes::cbc_encryptor(KeySize::KeySize256, key, iv, PkcsPadding))
+fn strip_padding(bytes: &[u8]) -> Result<&[u8], AppError> {
+    let &last = bytes.last().ok_or(AppError::InvalidEncryptedNote)?;
+    let count = usize::from(last);
+    if !(1..=BLOCK_LEN).contains(&count) {
+        return Err(AppError::InvalidEncryptedNote);
+    }
+    let end = bytes
+        .len()
+        .checked_sub(count)
+        .ok_or(AppError::InvalidEncryptedNote)?;
+    if bytes[end..].iter().any(|&byte| byte != last) {
+        return Err(AppError::InvalidEncryptedNote);
+    }
+    Ok(&bytes[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_valid_legacy_padding() {
+        assert_eq!(strip_padding(b"legacy\x02\x02").unwrap(), b"legacy");
+        assert_eq!(strip_padding(b"legacy\x01").unwrap(), b"legacy");
+        assert!(strip_padding(&[BLOCK_LEN as u8; BLOCK_LEN])
+            .unwrap()
+            .is_empty());
     }
 
-    pub fn decryptor(iv: &[u8], key: &[u8]) -> Self {
-        Aes::Decryptor(crypto::aes::cbc_decryptor(KeySize::KeySize256, key, iv, PkcsPadding))
-    }
-
-    pub fn write<I: Read, O: Write>(&mut self, input: &mut I, output: &mut O) -> Result<(), AppError> {
-        let mut in_buf = [0u8; 16];
-        let mut in_buf_len;
-        let mut out_buf = [0u8; 32];
-
-        let mut eof = false;
-        while !eof {
-            in_buf_len = input.read(&mut in_buf)?;
-            eof = in_buf_len < in_buf.len();
-
-            let mut in_ref_buf = RefReadBuffer::new(&in_buf[0..in_buf_len]);
-            let mut out_ref_buf = RefWriteBuffer::new(&mut out_buf);
-            self.process(&mut in_ref_buf, &mut out_ref_buf, eof)?;
-
-            assert_eq!(in_ref_buf.remaining(), 0);
-
-            let r = out_ref_buf.peek_read_buffer();
-            output.write_all(r.peek_remaining())?;
-        }
-
-        Ok(())
-    }
-
-    fn process(&mut self, input: &mut RefReadBuffer, output: &mut RefWriteBuffer, eof: bool) -> Result<BufferResult, SymmetricCipherError> {
-        match self {
-            Aes::Encryptor(enc) => enc.encrypt(input, output, eof),
-            Aes::Decryptor(dec) => dec.decrypt(input, output, eof)
+    #[test]
+    fn rejects_invalid_legacy_padding() {
+        for bytes in [
+            b"".as_slice(),
+            b"legacy\x00",
+            b"legacy\x11",
+            b"\x02",
+            b"legacy\x01\x02",
+        ] {
+            assert!(matches!(
+                strip_padding(bytes),
+                Err(AppError::InvalidEncryptedNote)
+            ));
         }
     }
 }
