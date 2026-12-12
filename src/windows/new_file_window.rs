@@ -40,7 +40,8 @@ fn clear_ui() -> impl Widget<AppState> {
                     ctx
                         .window()
                         .close();
-                }))
+                })
+                .disabled_if(|state, _| state.editing_blocked || state.tabs.disk_busy()))
                 .width(70.0)
                 .height(30.0))
             .expand_width()))
@@ -74,7 +75,8 @@ fn protected_ui() -> impl Widget<AppState> {
                     ctx
                         .window()
                         .close();
-                }))
+                })
+                .disabled_if(|state, _| state.editing_blocked || state.tabs.disk_busy()))
                 .width(70.0)
                 .height(30.0))
             .expand_width()))

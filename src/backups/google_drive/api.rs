@@ -5,6 +5,7 @@ use reqwest::blocking::multipart::{Form, Part};
 use serde_json::{json, Value};
 use crate::{AppError, GoogleDrive};
 use crate::backups::google_drive::id::Id;
+use super::REQUEST_TIMEOUT;
 
 impl GoogleDrive {
     pub fn list(&mut self, name: impl AsRef<str>, parent_id: Option<&Id>, is_folder: bool) -> Result<Vec<Id>, AppError> {
@@ -125,6 +126,7 @@ impl GoogleDrive {
         let url = format!("https://www.googleapis.com/drive/v3/files/{}?alt=media", file_id);
         let mut resp = self.client
             .get(url)
+            .timeout(REQUEST_TIMEOUT)
             .bearer_auth(self.credentials.access_token())
             .send()?;
 

@@ -3,10 +3,13 @@ use std::fs::File;
 use std::io::copy;
 use std::path::{Path, PathBuf};
 use zip::ZipWriter;
-use crate::{AppError, exe_directory, GoogleDrive};
+use uuid::Uuid;
+use crate::{AppError, GoogleDrive};
+use crate::state;
 
 pub mod google_drive;
 mod restore;
+pub(crate) use restore::PreparedRestore;
 
 pub trait BackupStorage {
     fn save<'a, 'b>(&mut self, names: Names<'a, 'b>, file: &Path) -> Result<(), AppError>;
@@ -26,27 +29,8 @@ impl Backup<GoogleDrive> {
 }
 
 impl <S: BackupStorage> Backup<S> {
-    pub fn backup<'a, 'b>(&mut self, names: impl Into<Names<'a, 'b>>, files: &[impl AsRef<Path>]) -> Result<(), AppError> {
-        let names = names.into();
-        let archive_file_path = self.temp_file_path()?;
-        {
-            let archive_file = File::create(&archive_file_path)?;
-            let mut archive = ZipWriter::new(archive_file);
-
-            for path in files {
-                let path = path.as_ref();
-                let file_name = Backup::<S>::extract_file_name(path)?;
-                archive.start_file(file_name, Default::default())?;
-
-                let mut file = File::open(path)?;
-                copy(&mut file, &mut archive)?;
-            }
-        }
-
-        self.storage.save(names, &archive_file_path)?;
-        fs::remove_file(&archive_file_path)?;
-
-        Ok(())
+    pub fn backup<'a, 'b>(&mut self, names: impl Into<Names<'a, 'b>>, archive: &BackupArchive) -> Result<(), AppError> {
+        self.storage.save(names.into(), &archive.path)
     }
 
     pub fn prepare_restore<'a, 'b>(
@@ -57,18 +41,33 @@ impl <S: BackupStorage> Backup<S> {
         restore::prepare(folder, |archive| self.storage.restore(names.into(), archive))
     }
 
-    fn extract_file_name(path: &Path) -> Result<&str, AppError> {
-        if let Some(os_file_name) = path.file_name() {
-            if let Some(file_name) = os_file_name.to_str() {
-                return Ok(file_name);
-            }
+}
+
+pub(crate) struct BackupArchive {
+    path: PathBuf,
+}
+
+impl BackupArchive {
+    pub(crate) fn create() -> Result<Self, AppError> {
+        let folder = state::docs_path()?;
+        let path = folder.join(format!(".notepad-backup-{}.zip", Uuid::new_v4()));
+        let file = File::options().write(true).create_new(true).open(&path)?;
+        let prepared = Self { path };
+        let mut archive = ZipWriter::new(file);
+        for path in state::docs(&folder)? {
+            let name = path.file_name().and_then(|name| name.to_str())
+                .ok_or_else(|| AppError::internal("Invalid note filename"))?;
+            archive.start_file(name, Default::default())?;
+            copy(&mut File::open(&path)?, &mut archive)?;
         }
-
-        Err(AppError::Internal("It is not a file"))
+        archive.finish()?;
+        Ok(prepared)
     }
+}
 
-    fn temp_file_path(&self) -> Result<PathBuf, AppError> {
-        Ok(exe_directory()?.join("temp.zip"))
+impl Drop for BackupArchive {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 

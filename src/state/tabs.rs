@@ -12,7 +12,8 @@ use crate::state::tab::Tab;
 pub struct Tabs {
     tabs: HashMap<u64, Tab>,
     to_remove: Vector<String>,
-    rev: u64
+    rev: u64,
+    disk_busy: bool,
 }
 
 impl Tabs {
@@ -34,14 +35,13 @@ impl Tabs {
         Ok(Tabs {
             tabs: HashMap::from(tabs),
             to_remove: Vector::new(),
-            rev
+            rev,
+            disk_busy: false,
         })
     }
 
-    pub fn reload(&mut self, docs_path: &Path) -> Result<(), AppError> {
-        let (_, tabs) = Self::load_tabs(docs_path)?;
-
-        for (_, loaded_tab) in tabs {
+    pub(crate) fn merge_restored(&mut self, tabs: Vec<Tab>) {
+        for mut loaded_tab in tabs {
             let pair = self.tabs
                 .iter_mut()
                 .find(|p| p.1.file_name() == loaded_tab.file_name());
@@ -50,11 +50,10 @@ impl Tabs {
                 tab.update(&loaded_tab);
             } else {
                 self.rev += 1;
+                loaded_tab.id = self.rev;
                 self.tabs.insert(self.rev, loaded_tab);
             }
         }
-
-        Ok(())
     }
 
     fn load_tabs(docs_path: &Path) -> Result<(u64, collections::HashMap<u64, Tab>), AppError> {
@@ -90,6 +89,7 @@ impl Tabs {
     }
 
     pub fn add(&mut self, name: String, password: Option<String>) -> Result<(), AppError> {
+        self.ensure_disk_available()?;
         for (_, tab) in &self.tabs {
             if tab.name == name {
                 return Err(AppError::FileAlreadyExist)
@@ -104,28 +104,54 @@ impl Tabs {
     }
 
     pub fn remove(&mut self, key: u64) -> Result<(), AppError> {
-        let tab = self.tabs.remove(&key).ok_or(AppError::internal("Invalid key"))?;
-
+        self.ensure_disk_available()?;
+        let tab = self.tabs.get(&key).ok_or(AppError::internal("The note is already closed"))?;
         let path = tab.remove()?;
         let file_name = path
             .to_str().ok_or(AppError::internal("Invalid file name"))?
             .to_string();
 
+        self.tabs.remove(&key);
         self.to_remove.push_back(file_name);
         self.rev += 1;
         Ok(())
     }
 
-    pub(super) fn save(&mut self) -> Result<(), AppError> {
+    pub(crate) fn disk_busy(&self) -> bool {
+        self.disk_busy
+    }
+
+    pub(crate) fn set_disk_busy(&mut self, busy: bool) {
+        self.disk_busy = busy;
+    }
+
+    pub(crate) fn ensure_disk_available(&self) -> Result<(), AppError> {
+        if self.disk_busy {
+            return Err(AppError::internal("The notes are being saved or restored. Try again when finished"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn same_notes(&self, other: &Self) -> bool {
+        self.rev == other.rev && (self.tabs.ptr_eq(&other.tabs) || self.tabs == other.tabs)
+    }
+
+    pub(crate) fn saved(&mut self) {
+        self.to_remove.clear();
+    }
+
+    pub(crate) fn save(&self) -> Result<(), AppError> {
         for (_, tab) in &self.tabs {
             tab.save()?;
         }
 
         for file_name in &self.to_remove {
-            fs::remove_file(&file_name)?;
+            match fs::remove_file(file_name) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
         }
-
-        self.to_remove.clear();
 
         Ok(())
     }

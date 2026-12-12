@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, copy};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use uuid::Uuid;
@@ -77,34 +78,41 @@ impl PreparedRestore {
             .collect()
     }
 
-    pub(crate) fn publish(
+    pub(crate) fn publish<T>(
         mut self,
-        reload: impl FnOnce() -> Result<(), AppError>,
-    ) -> Result<(), AppError> {
+        reload: impl FnOnce(&[PathBuf]) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
         restore_directory(&self.folder)?;
         let mut files = self.plan()?;
-        let result = files
-            .iter_mut()
-            .try_for_each(RestoreFile::publish)
-            .and_then(|()| reload());
-        if let Err(error) = result {
-            let mut rollback_error = None;
-            for file in files.iter_mut().rev() {
-                if let Err(error) = file.rollback() {
-                    rollback_error.get_or_insert(error);
+        let paths: Vec<_> = files.iter().map(|file| file.live.clone()).collect();
+        // Once a live file has moved, retain its original until publication or rollback succeeds.
+        self.workspace.keep = true;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            files.iter_mut().try_for_each(RestoreFile::publish)?;
+            reload(&paths)
+        }))
+        .unwrap_or_else(|_| Err(AppError::internal("Restore stopped unexpectedly")));
+        if let Err(error) = &result {
+            let rollback = catch_unwind(AssertUnwindSafe(|| {
+                let mut first_error = None;
+                for file in files.iter_mut().rev() {
+                    if let Err(error) = file.rollback() {
+                        first_error.get_or_insert(error);
+                    }
                 }
-            }
-            if let Some(rollback_error) = rollback_error {
-                self.workspace.keep = true;
+                first_error
+            }))
+            .unwrap_or_else(|_| Some(io::Error::other("Rollback stopped unexpectedly")));
+            if let Some(rollback_error) = rollback {
                 let previous = self.workspace.path.join("previous");
                 return Err(io::Error::other(format!(
                     "Restore failed ({error}). Rollback failed ({rollback_error}). Previous notes are recoverable from {}",
                     previous.display()
                 )).into());
             }
-            return Err(error);
         }
-        Ok(())
+        self.workspace.keep = false;
+        result
     }
 }
 
@@ -320,7 +328,7 @@ mod tests {
     use zip::{CompressionMethod, ZipWriter};
 
     use super::*;
-    use crate::state::tabs::Tabs;
+    use crate::state::{tab::Tab, tabs::Tabs};
 
     struct TestDir {
         root: PathBuf,
@@ -354,7 +362,10 @@ mod tests {
             dir
         }
 
-        fn restore(&self, reload: impl FnOnce() -> Result<(), AppError>) -> Result<(), AppError> {
+        fn restore(
+            &self,
+            reload: impl FnOnce(&[PathBuf]) -> Result<(), AppError>,
+        ) -> Result<(), AppError> {
             prepare(&self.docs, |destination| {
                 fs::copy(&self.archive, destination)?;
                 Ok(())
@@ -383,7 +394,7 @@ mod tests {
     #[test]
     fn restores_changed_and_new_notes_and_keeps_other_notes() {
         let dir = TestDir::new(&[("note.txt", b"restored"), ("new.txt", b"new")]);
-        dir.restore(|| {
+        dir.restore(|_| {
             assert_eq!(dir.read("note.txt"), "restored");
             assert_eq!(dir.read("new.txt"), "new");
             Ok(())
@@ -397,7 +408,7 @@ mod tests {
     #[test]
     fn preserves_existing_filename_spelling() {
         let dir = TestDir::new(&[("NOTE.txt", b"restored")]);
-        dir.restore(|| Ok(())).unwrap();
+        dir.restore(|_| Ok(())).unwrap();
         assert_eq!(dir.read("note.txt"), "restored");
         assert!(fs::read_dir(&dir.docs)
             .unwrap()
@@ -423,7 +434,7 @@ mod tests {
             output.stdout
         };
         let previous_acl = read_acl();
-        dir.restore(|| Ok(())).unwrap();
+        dir.restore(|_| Ok(())).unwrap();
         assert_eq!(read_acl(), previous_acl);
     }
 
@@ -431,7 +442,7 @@ mod tests {
     #[test]
     fn rejects_case_collisions_before_publication() {
         let dir = TestDir::new(&[("note.txt", b"restored"), ("NOTE.txt", b"duplicate")]);
-        assert!(dir.restore(|| panic!("must not reload")).is_err());
+        assert!(dir.restore(|_| panic!("must not reload")).is_err());
         dir.check_unchanged();
     }
 
@@ -447,7 +458,7 @@ mod tests {
         archive[start] ^= 1;
         fs::write(&dir.archive, archive).unwrap();
 
-        assert!(dir.restore(|| panic!("must not reload")).is_err());
+        assert!(dir.restore(|_| panic!("must not reload")).is_err());
         dir.check_unchanged();
     }
 
@@ -459,15 +470,38 @@ mod tests {
         ]);
         fs::write(dir.docs.join("note.v2.txt"), "old dotted").unwrap();
         let mut tabs = Tabs::load_from(&dir.docs).unwrap();
+        let snapshot = tabs.clone();
         let dotted_id = tabs
             .keys()
             .into_iter()
             .find(|&id| tabs.get(id).name == "note.v2")
             .unwrap();
+        let _ = tabs.get_mut(dotted_id);
+        assert!(tabs.same_notes(&snapshot));
+        let local_id = tabs
+            .keys()
+            .into_iter()
+            .find(|&id| tabs.get(id).name == "local")
+            .unwrap();
+        let unlocked = TabContent::Opened {
+            text: "local".into(),
+            password: "test password".into(),
+        };
+        tabs.get_mut(local_id).content = unlocked.clone();
+        assert!(!tabs.same_notes(&snapshot));
 
-        dir.restore(|| tabs.reload(&dir.docs)).unwrap();
+        dir.restore(|files| {
+            let loaded = files
+                .iter()
+                .map(|path| Tab::load(0, path))
+                .collect::<Result<_, _>>()?;
+            tabs.merge_restored(loaded);
+            Ok(())
+        })
+        .unwrap();
 
         assert_eq!(tabs.keys().len(), 4);
+        assert_eq!(tabs.get(local_id).content, unlocked);
         assert_eq!(
             tabs.get(dotted_id).content,
             TabContent::Clear {
@@ -486,6 +520,7 @@ mod tests {
                 text: "legacy".into()
             }
         );
+        assert_eq!(tabs.get(legacy.id).name, "legacy.saving");
         assert_eq!(dir.read("note.txt"), "old");
     }
 
@@ -494,7 +529,7 @@ mod tests {
         for contents in [b"\xff".as_slice(), b"ENC\xff"] {
             let dir = TestDir::new(&[("note.txt", b"restored"), ("new.txt", contents)]);
             assert!(matches!(
-                dir.restore(|| panic!("must not reload")),
+                dir.restore(|_| panic!("must not reload")),
                 Err(AppError::InvalidEncryptedNote)
             ));
             dir.check_unchanged();
@@ -504,7 +539,7 @@ mod tests {
     #[test]
     fn failed_reload_rolls_back_replacements_and_additions() {
         let dir = TestDir::new(&[("note.txt", b"restored"), ("new.txt", b"new")]);
-        let result = dir.restore(|| {
+        let result = dir.restore(|_| {
             assert_eq!(dir.read("note.txt"), "restored");
             assert_eq!(dir.read("new.txt"), "new");
             Err(AppError::internal("reload failure"))
@@ -514,9 +549,24 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_reload_rolls_back_replacements_and_additions() {
+        let dir = TestDir::new(&[("note.txt", b"restored"), ("new.txt", b"new")]);
+        let result = dir.restore(|_| {
+            assert_eq!(dir.read("note.txt"), "restored");
+            assert_eq!(dir.read("new.txt"), "new");
+            panic!("simulated interruption");
+        });
+        assert!(matches!(
+            result,
+            Err(AppError::Internal("Restore stopped unexpectedly"))
+        ));
+        dir.check_unchanged();
+    }
+
+    #[test]
     fn rollback_restores_original_if_published_file_disappears() {
         let dir = TestDir::new(&[("note.txt", b"restored")]);
-        let result = dir.restore(|| {
+        let result = dir.restore(|_| {
             fs::remove_file(dir.docs.join("note.txt"))?;
             Err(AppError::internal("reload failure"))
         });
@@ -527,7 +577,7 @@ mod tests {
     #[test]
     fn failed_rollback_keeps_original_note_in_recovery_directory() {
         let dir = TestDir::new(&[("note.txt", b"restored"), ("new.txt", b"new")]);
-        let result = dir.restore(|| {
+        let result = dir.restore(|_| {
             let note = dir.docs.join("note.txt");
             fs::remove_file(&note)?;
             fs::create_dir(note)?;

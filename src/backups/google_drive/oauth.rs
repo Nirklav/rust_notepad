@@ -1,6 +1,8 @@
 use std::io;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
 use reqwest::blocking::Client;
 use reqwest::{header};
 use reqwest::header::HeaderMap;
@@ -9,23 +11,32 @@ use crate::AppError;
 use crate::backups::google_drive::credentials::Credentials;
 use crate::backups::google_drive::GoogleDrive;
 use crate::backups::google_drive::token::RawToken;
+use super::REQUEST_TIMEOUT;
 
 pub const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 pub const REDIRECT_ADDR : &str = "127.0.0.1:12675";
 pub const SCOPES : &str = "https://www.googleapis.com/auth/drive.file";
+const AUTHORIZATION_TIMEOUT: Duration = Duration::from_secs(90);
+const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CALLBACK_HEADER: usize = 16 * 1024;
 
 impl GoogleDrive {
     pub fn new() -> Result<Self, AppError> {
         let mut drive = GoogleDrive {
             credentials: Credentials::load()?,
-            client: Client::new()
+            client: Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(REQUEST_TIMEOUT)
+                .build()?,
         };
 
         if drive.credentials.is_token_empty() {
             drive.authenticate()?;
         } else {
-            if let Err(AppError::GoogleDriveClientError(_)) = drive.refresh_access_token() {
-                drive.authenticate()?;
+            match drive.refresh_access_token() {
+                Ok(()) => (),
+                Err(AppError::GoogleDriveClientError(_)) => drive.authenticate()?,
+                Err(error) => return Err(error),
             }
         }
 
@@ -33,9 +44,10 @@ impl GoogleDrive {
     }
 
     fn authenticate(&mut self) -> Result<(), AppError> {
+        let listener = TcpListener::bind(REDIRECT_ADDR)?;
         let user_consent_url = self.user_consent_url();
         open::that(user_consent_url)?;
-        let redirect = Redirect::receive()?;
+        let redirect = Redirect::receive(listener, AUTHORIZATION_TIMEOUT)?;
         self.access_token(&redirect.code, &redirect.state)?;
         Ok(())
     }
@@ -125,59 +137,57 @@ struct Redirect {
 }
 
 impl Redirect {
-    pub fn receive() -> Result<Self, AppError> {
-        let listener = TcpListener::bind(REDIRECT_ADDR)?;
-
-        loop {
-            for stream in listener.incoming() {
-                match stream {
-                    Ok(mut s) => {
-                        let request = Self::read(&mut s)?;
-                        Self::write(&mut s)?;
-                        return Self::parse(request);
+    fn receive(listener: TcpListener, timeout: Duration) -> Result<Self, AppError> {
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        while let Some(remaining) = time_left(deadline) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false)?;
+                    let callback_deadline = deadline.min(Instant::now() + CALLBACK_TIMEOUT);
+                    let request = Self::read(&mut stream, callback_deadline)?;
+                    // The small browser response is best effort once the callback has arrived.
+                    if let Some(remaining) = time_left(callback_deadline) {
+                        if stream.set_write_timeout(Some(remaining)).is_ok() {
+                            let _ = Self::write(&mut stream);
+                        }
                     }
-                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        // wait until network socket is ready, typically implemented
-                        // via platform-specific APIs such as epoll or IOCP
-
-                        continue;
-                    }
-                    Err(_e) => {
-                        continue;
-                    },
+                    return Self::parse(request);
                 }
-            };
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => (),
+                Err(error) => return Err(error.into()),
+            }
         }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "Google Drive authorization timed out").into())
     }
 
-    fn read(stream: &mut TcpStream) -> Result<Vec<u8>, AppError> {
+    fn read(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, AppError> {
         let mut request = Vec::new();
-        loop {
-            const BUF_SIZE : usize = 4096;
-            let mut buf = [0u8; BUF_SIZE];
-
+        let mut buf = [0; 4096];
+        while let Some(remaining) = time_left(deadline) {
+            stream.set_read_timeout(Some(remaining))?;
             match stream.read(&mut buf) {
-                Ok(val) => if val > 0 {
-                    request.extend_from_slice(&buf[0..val]);
-                    if val < BUF_SIZE {
-                        return Ok(request)
-                    }
-                } else {
-                    return Ok(request)
-                },
-                Err(_) => return Err(AppError::internal("Redirect server error"))
-            };
+                Ok(0) => return Err(AppError::internal("The authorization callback closed early")),
+                Ok(count) => request.extend_from_slice(&buf[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+                Err(error) => return Err(error.into()),
+            }
+            if request.len() > MAX_CALLBACK_HEADER {
+                return Err(AppError::internal("The authorization callback was too large"));
+            }
+            if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                return Ok(request);
+            }
         }
+        Err(io::Error::new(io::ErrorKind::TimedOut, "Google Drive authorization callback timed out").into())
     }
 
     fn write(stream: &mut TcpStream) -> Result<(), AppError> {
-        writeln!(stream, "HTTP/1.1 200 OK")?;
-        writeln!(stream, "Server: notepad (rust)")?;
-        writeln!(stream, "Content-Length: 2")?;
-        writeln!(stream, "Content-Type: text/html")?;
-        writeln!(stream, "Connection: Closed")?;
-        writeln!(stream)?;
-        writeln!(stream, "OK")?;
+        let _ = stream.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")?;
         Ok(())
     }
 
@@ -201,6 +211,9 @@ impl Redirect {
             match split.next() {
                 Some("code") => code = split.next(),
                 Some("state") => state = split.next(),
+                Some("error") if split.next() == Some("access_denied") => {
+                    return Err(AppError::internal("Google Drive authorization was canceled"));
+                }
                 _ => { }
             }
 
@@ -215,5 +228,31 @@ impl Redirect {
         }
 
         Err(AppError::internal("code and state not found"))
+    }
+}
+
+fn time_left(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    (!remaining.is_zero()).then_some(remaining)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorization_times_out_without_a_browser_callback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let result = Redirect::receive(listener, Duration::from_millis(30));
+        assert!(matches!(result, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn incomplete_callback_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut browser = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        browser.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        let result = Redirect::receive(listener, Duration::from_millis(100));
+        assert!(matches!(result, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::TimedOut));
     }
 }

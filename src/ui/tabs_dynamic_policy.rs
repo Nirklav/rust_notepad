@@ -92,9 +92,14 @@ impl TabsPolicy for TabsDynamicPolicy {
                 .on_click(move |ctx, _tabs: &mut Tabs, _env| {
                     ctx.new_window(windows::dialog_window::new(
                         "Are you sure?",
-                        move |_ctx, state: &mut AppState, _env| {
-                            state.tabs.remove(key).expect("Unexpected error")
+                        move |ctx, state: &mut AppState, _env| {
+                            if !state.editing_blocked {
+                                if let Err(error) = state.tabs.remove(key) {
+                                    ctx.new_window(windows::information_window::new(error.to_string()));
+                                }
+                            }
                         }));
-                }))
+                })
+                .disabled_if(|tabs, _| tabs.disk_busy()))
     }
 }

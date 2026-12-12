@@ -15,11 +15,11 @@ pub(crate) use file_permissions::preserve_permissions;
 
 const DIR : &str = "./docs";
 
-fn docs_path() -> Result<PathBuf, AppError> {
+pub(crate) fn docs_path() -> Result<PathBuf, AppError> {
     Ok(exe_directory()?.join(DIR))
 }
 
-fn docs(path: &Path) -> Result<Vec<PathBuf>, AppError> {
+pub(crate) fn docs(path: &Path) -> Result<Vec<PathBuf>, AppError> {
     let mut docs = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;

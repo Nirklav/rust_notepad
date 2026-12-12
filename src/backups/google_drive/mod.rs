@@ -6,11 +6,14 @@ mod api;
 mod id;
 
 use std::path::Path;
+use std::time::Duration;
 use reqwest::blocking::{Client, Response};
 use crate::AppError;
 use crate::backups::{BackupStorage, Names};
 use crate::backups::google_drive::credentials::Credentials;
 use crate::backups::google_drive::id::Id;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct GoogleDrive {
     credentials: Credentials,
