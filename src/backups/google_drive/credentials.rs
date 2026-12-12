@@ -26,7 +26,7 @@ impl Credentials {
     }
 
     pub fn update_access_token(&mut self, access_token: String, expires_in: i64) -> Result<(), AppError> {
-        let mut token = self.token
+        let token = self.token
             .as_mut()
             .ok_or(AppError::internal("Token is empty"))?
             .value_mut();
