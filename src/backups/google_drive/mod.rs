@@ -37,8 +37,6 @@ impl GoogleDrive {
             return Ok(());
         }
 
-        dbg!(response);
-
         if status.is_client_error() {
             Err(AppError::GoogleDriveClientError(status.as_u16()))
         } else {

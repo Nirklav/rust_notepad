@@ -2,7 +2,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use aes_gcm::{aead::AeadInOut, Aes256Gcm, KeyInit, P_MAX};
 use argon2::{Algorithm, Argon2, Block, Params, Version};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
 
@@ -46,9 +46,14 @@ pub fn open(file: &mut (impl Read + Seek), password: &str) -> Result<String, App
     cipher
         .decrypt_in_place(&nonce.into(), &header, &mut *bytes)
         .map_err(|_| AppError::NoteAuthenticationFailed)?;
-    std::str::from_utf8(&bytes)
-        .map(str::to_owned)
-        .map_err(|_| AppError::InvalidEncryptedNote)
+    decode_plaintext(bytes)
+}
+
+pub(crate) fn decode_plaintext(mut bytes: Zeroizing<Vec<u8>>) -> Result<String, AppError> {
+    String::from_utf8(std::mem::take(&mut *bytes)).map_err(|error| {
+        error.into_bytes().zeroize();
+        AppError::InvalidEncryptedNote
+    })
 }
 
 pub fn save(file: &mut impl Write, text: &str, password: &str) -> Result<(), AppError> {
@@ -104,7 +109,9 @@ fn payload_len(file_len: u64) -> Result<usize, AppError> {
     if !(TAG_LEN as u64..=P_MAX + TAG_LEN as u64).contains(&len) {
         return Err(AppError::InvalidEncryptedNote);
     }
-    usize::try_from(len).map_err(|_| AppError::InvalidEncryptedNote)
+    isize::try_from(len)
+        .map(|len| len as usize)
+        .map_err(|_| AppError::InvalidEncryptedNote)
 }
 
 fn read_exact(file: &mut impl Read, bytes: &mut [u8]) -> Result<(), AppError> {
@@ -138,6 +145,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decodes_plaintext_in_the_buffer_it_already_owns() {
+        let bytes = Zeroizing::new("Note with café and 📝".as_bytes().to_vec());
+        let allocation = bytes.as_ptr();
+        let note = decode_plaintext(bytes).unwrap();
+        assert_eq!(note.as_ptr(), allocation);
+        assert_eq!(note, "Note with café and 📝");
+        assert!(matches!(
+            decode_plaintext(Zeroizing::new(vec![0xff])),
+            Err(AppError::InvalidEncryptedNote)
+        ));
+    }
+
+    #[test]
     fn checks_payload_bounds_without_allocating_the_payload() {
         let min_file_len = (HEADER_LEN + TAG_LEN) as u64;
         assert!(matches!(
@@ -145,12 +165,12 @@ mod tests {
             Err(AppError::InvalidEncryptedNote)
         ));
         assert_eq!(payload_len(min_file_len).unwrap(), TAG_LEN);
+        let max_payload = (P_MAX + TAG_LEN as u64).min(isize::MAX as u64);
+        let max_file_len = HEADER_LEN as u64 + max_payload;
+        assert_eq!(payload_len(max_file_len).unwrap(), max_payload as usize);
         assert!(matches!(
-            payload_len(min_file_len + P_MAX + 1),
+            payload_len(max_file_len + 1),
             Err(AppError::InvalidEncryptedNote)
         ));
-        if let Ok(max_payload) = usize::try_from(P_MAX + TAG_LEN as u64) {
-            assert_eq!(payload_len(min_file_len + P_MAX).unwrap(), max_payload);
-        }
     }
 }

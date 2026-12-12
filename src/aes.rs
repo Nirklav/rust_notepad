@@ -3,8 +3,9 @@ use std::io::{self, Read};
 use crypto::aes::{cbc_decryptor, KeySize};
 use crypto::blockmodes::NoPadding;
 use crypto::buffer::{ReadBuffer, RefReadBuffer, RefWriteBuffer, WriteBuffer};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
+use crate::encrypted_note::decode_plaintext;
 use crate::error::AppError;
 
 pub(crate) const BLOCK_LEN: usize = 16;
@@ -14,12 +15,16 @@ pub fn decrypt(
     input: &mut impl Read,
     iv: &[u8; BLOCK_LEN],
     key: &[u8; 32],
+    len: usize,
 ) -> Result<String, AppError> {
     let mut decryptor = cbc_decryptor(KeySize::KeySize256, key, iv, NoPadding);
     let mut ciphertext = [0; BLOCK_LEN];
     let mut scratch = Zeroizing::new([0; 2 * BLOCK_LEN]);
     let mut plaintext = Zeroizing::new(Vec::new());
-    let mut saw_block = false;
+    plaintext
+        .try_reserve_exact(len)
+        .map_err(|_| AppError::InvalidEncryptedNote)?;
+    let mut remaining = len;
 
     loop {
         let mut filled = 0;
@@ -32,25 +37,33 @@ pub fn decrypt(
             }
         }
         let eof = filled == 0;
-        if filled < BLOCK_LEN && (!eof || !saw_block) {
+        if (eof && remaining != 0) || (!eof && filled != BLOCK_LEN) {
             return Err(AppError::InvalidEncryptedNote);
         }
-        saw_block = true;
+        remaining = remaining
+            .checked_sub(filled)
+            .ok_or(AppError::InvalidEncryptedNote)?;
         let mut input_buffer = RefReadBuffer::new(&ciphertext[..filled]);
         let mut output_buffer = RefWriteBuffer::new(&mut *scratch);
         decryptor.decrypt(&mut input_buffer, &mut output_buffer, eof)?;
         if input_buffer.remaining() != 0 {
             return Err(AppError::InvalidEncryptedNote);
         }
-        plaintext.extend_from_slice(output_buffer.peek_read_buffer().peek_remaining());
+        let output_buffer = output_buffer.peek_read_buffer();
+        let output = output_buffer.peek_remaining();
+        if output.len() > len - plaintext.len() {
+            return Err(AppError::InvalidEncryptedNote);
+        }
+        plaintext.extend_from_slice(output);
         if eof {
             break;
         }
     }
 
-    std::str::from_utf8(strip_padding(&plaintext)?)
-        .map(str::to_owned)
-        .map_err(|_| AppError::InvalidEncryptedNote)
+    let text_len = strip_padding(&plaintext)?.len();
+    plaintext[text_len..].zeroize();
+    plaintext.truncate(text_len);
+    decode_plaintext(plaintext)
 }
 
 fn strip_padding(bytes: &[u8]) -> Result<&[u8], AppError> {

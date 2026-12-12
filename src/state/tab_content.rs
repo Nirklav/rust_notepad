@@ -1,6 +1,8 @@
+use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use druid::Data;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
 use crate::ui::password_text::PasswordText;
@@ -13,16 +15,39 @@ const UTF8_BUFFER_LEN: usize = 8 * 1024;
 enum StoredNote {
     Unmarked,
     LegacyPrefixedText,
-    Legacy,
+    Legacy(u64),
     MalformedLegacy,
     Authenticated,
 }
 
-#[derive(Clone, Data, Debug, PartialEq)]
+#[derive(Clone, Data, PartialEq)]
 pub enum TabContent {
     Clear { text: String },
     Opened { text: String, password: String },
     Closed { password: PasswordText },
+}
+
+impl fmt::Debug for TabContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Clear { .. } => "Clear { .. }",
+            Self::Opened { .. } => "Opened { .. }",
+            Self::Closed { .. } => "Closed { .. }",
+        })
+    }
+}
+
+impl Drop for TabContent {
+    fn drop(&mut self) {
+        match self {
+            Self::Clear { text } => text.zeroize(),
+            Self::Opened { text, password } => {
+                text.zeroize();
+                password.zeroize();
+            }
+            Self::Closed { .. } => (),
+        }
+    }
 }
 
 impl TabContent {
@@ -47,7 +72,7 @@ impl TabContent {
                 TabContent::Clear { text }
             }
             // Keep damaged encrypted notes locked so unlock can report the error in the UI.
-            StoredNote::Legacy | StoredNote::MalformedLegacy | StoredNote::Authenticated => {
+            StoredNote::Legacy(_) | StoredNote::MalformedLegacy | StoredNote::Authenticated => {
                 TabContent::Closed {
                     password: PasswordText::new(),
                 }
@@ -65,7 +90,7 @@ impl TabContent {
                     Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 note").into())
                 }
             }
-            StoredNote::LegacyPrefixedText | StoredNote::Legacy => Ok(()),
+            StoredNote::LegacyPrefixedText | StoredNote::Legacy(_) => Ok(()),
             StoredNote::MalformedLegacy => Err(AppError::InvalidEncryptedNote),
             StoredNote::Authenticated => encrypted_note::validate(file),
         }
@@ -73,7 +98,7 @@ impl TabContent {
 
     fn read_format(file: &mut (impl Read + Seek)) -> Result<StoredNote, AppError> {
         file.rewind()?;
-        let mut header = [0; LEGACY_MARKER.len()];
+        let mut header = Zeroizing::new([0; LEGACY_MARKER.len()]);
         match file.read_exact(&mut header[..1]) {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 return Ok(StoredNote::Unmarked);
@@ -92,7 +117,7 @@ impl TabContent {
             }
             result => result?,
         }
-        if header != LEGACY_MARKER {
+        if *header != LEGACY_MARKER {
             return Ok(StoredNote::Unmarked);
         }
 
@@ -101,13 +126,12 @@ impl TabContent {
             return Ok(StoredNote::LegacyPrefixedText);
         }
         let len = file.seek(SeekFrom::End(0))?;
-        let valid_layout = len
+        let payload_len = len
             .checked_sub(LEGACY_HEADER_LEN as u64)
-            .is_some_and(|len| len > 0 && len % aes::BLOCK_LEN as u64 == 0);
-        Ok(if valid_layout {
-            StoredNote::Legacy
-        } else {
-            StoredNote::MalformedLegacy
+            .filter(|&len| len > 0 && len % aes::BLOCK_LEN as u64 == 0);
+        Ok(match payload_len {
+            Some(len) => StoredNote::Legacy(len),
+            None => StoredNote::MalformedLegacy,
         })
     }
 
@@ -118,9 +142,9 @@ impl TabContent {
         let password = password.value();
         let text = match Self::read_format(file)? {
             StoredNote::Authenticated => encrypted_note::open(file, password)?,
-            StoredNote::Legacy => {
+            StoredNote::Legacy(len) => {
                 file.seek(SeekFrom::Start(LEGACY_MARKER.len() as u64))?;
-                Self::open_legacy(file, password)?
+                Self::open_legacy(file, password, len)?
             }
             StoredNote::Unmarked | StoredNote::LegacyPrefixedText | StoredNote::MalformedLegacy => {
                 return Err(AppError::InvalidEncryptedNote);
@@ -132,7 +156,7 @@ impl TabContent {
         })
     }
 
-    fn open_legacy(file: &mut impl Read, password: &str) -> Result<String, AppError> {
+    fn open_legacy(file: &mut impl Read, password: &str, len: u64) -> Result<String, AppError> {
         let mut verifier = [0; hash::STORAGE_HASH_SIZE];
         file.read_exact(&mut verifier)?;
         hash::storage_check(password, &verifier)?;
@@ -140,7 +164,8 @@ impl TabContent {
         let mut iv = [0; aes::BLOCK_LEN];
         file.read_exact(&mut iv)?;
         let key = hash::cypher(password);
-        aes::decrypt(file, &iv, &key)
+        let len = usize::try_from(len).map_err(|_| AppError::InvalidEncryptedNote)?;
+        aes::decrypt(file, &iv, &key, len)
     }
 
     pub fn save(&self, file: &mut impl Write) -> Result<(), AppError> {
@@ -155,7 +180,7 @@ impl TabContent {
 }
 
 fn is_utf8(file: &mut impl Read) -> io::Result<bool> {
-    let mut buffer = [0; UTF8_BUFFER_LEN];
+    let mut buffer = Zeroizing::new([0; UTF8_BUFFER_LEN]);
     let mut pending = 0;
     loop {
         let count = match file.read(&mut buffer[pending..]) {
@@ -189,11 +214,13 @@ mod tests {
     struct CountedReader<'a> {
         input: Cursor<&'a [u8]>,
         bytes_read: usize,
+        max_read: usize,
     }
 
     impl Read for CountedReader<'_> {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let count = self.input.read(buffer)?;
+            let len = buffer.len().min(self.max_read);
+            let count = self.input.read(&mut buffer[..len])?;
             self.bytes_read += count;
             Ok(count)
         }
@@ -280,6 +307,7 @@ mod tests {
             let mut input = CountedReader {
                 input: Cursor::new(&bytes[..len]),
                 bytes_read: 0,
+                max_read: usize::MAX,
             };
             let mut note = TabContent::read(&mut input).unwrap();
             let TabContent::Closed { password } = &mut note else {
@@ -395,7 +423,7 @@ mod tests {
 
     #[test]
     fn repeated_saves_use_fresh_salts_and_nonces_for_empty_notes() {
-        let note = protected("", "test password");
+        let note = protected("", "");
         let mut first = Vec::new();
         let mut second = Vec::new();
         note.save(&mut first).unwrap();
@@ -411,7 +439,28 @@ mod tests {
             first[first_nonce..end_nonce],
             second[first_nonce..end_nonce]
         );
-        assert_eq!(unlock(&first, "test password").unwrap(), note);
+        assert_eq!(unlock(&first, "").unwrap(), note);
+    }
+
+    #[test]
+    fn debug_output_redacts_note_content_and_passphrases() {
+        for (note, expected) in [
+            (
+                TabContent::Clear {
+                    text: "note body".into(),
+                },
+                "Clear { .. }",
+            ),
+            (protected("note body", "sample passphrase"), "Opened { .. }"),
+            (
+                TabContent::Closed {
+                    password: PasswordText::from_str("sample passphrase"),
+                },
+                "Closed { .. }",
+            ),
+        ] {
+            assert_eq!(format!("{note:?}"), expected);
+        }
     }
 
     #[test]
@@ -430,7 +479,15 @@ mod tests {
             unlock(legacy, "wrong password"),
             Err(AppError::InvalidPassword)
         ));
-        let note = unlock(legacy, password).unwrap();
+        let mut input = CountedReader {
+            input: Cursor::new(legacy.as_slice()),
+            bytes_read: 0,
+            max_read: 3,
+        };
+        let locked = TabContent::Closed {
+            password: PasswordText::from_str(password),
+        };
+        let note = locked.open(&mut input).unwrap();
         assert_eq!(
             note,
             protected("A legacy note for the migration test.", password)

@@ -124,7 +124,6 @@ impl GoogleDrive {
             .post(TOKEN_ENDPOINT)
             .headers(headers)
             .form(&params)
-            .basic_auth(creds.client_id(), Some(creds.client_secret()))
             .send()?;
 
         Self::assert_success(&resp)?;
