@@ -1,4 +1,5 @@
 use std::io;
+use std::path::PathBuf;
 use std::string::FromUtf8Error;
 use serde_json;
 use getrandom;
@@ -26,6 +27,12 @@ pub enum AppError {
     NoteEncryptionFailed,
     #[error("Backup file not found")]
     BackupNotFound,
+    #[error("Restore failed ({restore}). Rollback failed ({rollback}). Previous notes are recoverable from {path}", path = .previous.display())]
+    RestoreRollbackFailed {
+        restore: Box<AppError>,
+        rollback: io::Error,
+        previous: PathBuf,
+    },
     #[error("Io error: {0}")]
     Io(#[from] io::Error),
     #[error("Cypher error")]

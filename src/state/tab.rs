@@ -195,6 +195,38 @@ mod tests {
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn denies_replacement_while_existing_note_is_open_without_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        use winapi::um::winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = TestDir::new();
+        let path = dir.0.join("note.txt");
+        let old_contents = b"old note\r\n";
+        fs::write(&path, old_contents).unwrap();
+        let mut tab = Tab::load(1, &path).unwrap();
+        tab.content = TabContent::Clear { text: "new note".into() };
+        let held = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+
+        let error = tab.save_to(&path).unwrap_err();
+        assert!(matches!(&error, AppError::Io(error)
+            if matches!(error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))), "{error:?}");
+        assert_eq!(fs::read(&path).unwrap(), old_contents);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+
+        drop(held);
+        tab.save_to(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new note");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
     #[test]
     fn listing_excludes_new_save_temps_and_keeps_legacy_names() {
         let dir = TestDir::new();

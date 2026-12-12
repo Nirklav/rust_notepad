@@ -1,5 +1,5 @@
 use druid::{Widget, WidgetExt, WindowDesc};
-use druid::widget::{Button, CrossAxisAlignment, Flex, Label, LineBreaking, Padding, SizedBox};
+use druid::widget::{Button, CrossAxisAlignment, Flex, Label, LineBreaking, Padding, Scroll, SizedBox};
 use crate::{AppState};
 use crate::windows::primary_screen_center;
 
@@ -16,9 +16,9 @@ pub fn new<S: AsRef<str>>(message: S) -> WindowDesc<AppState> {
 pub fn ui(message: String) -> impl Widget<AppState> {
     Padding::new(10.0, Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::End)
-        .with_flex_child(Label::new(message)
+        .with_flex_child(Scroll::new(Label::new(message)
             .with_line_break_mode(LineBreaking::WordWrap)
-            .expand(), 1.0)
+            .expand_width()).vertical().expand_width(), 1.0)
         .with_spacer(10.0)
         .with_child(SizedBox::new(Button::new("Ok")
             .on_click(|ctx, _data: &mut AppState, _env| {

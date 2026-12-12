@@ -92,7 +92,7 @@ impl PreparedRestore {
             reload(&paths)
         }))
         .unwrap_or_else(|_| Err(AppError::internal("Restore stopped unexpectedly")));
-        if let Err(error) = &result {
+        if let Err(error) = result {
             let rollback = catch_unwind(AssertUnwindSafe(|| {
                 let mut first_error = None;
                 for file in files.iter_mut().rev() {
@@ -104,12 +104,14 @@ impl PreparedRestore {
             }))
             .unwrap_or_else(|_| Some(io::Error::other("Rollback stopped unexpectedly")));
             if let Some(rollback_error) = rollback {
-                let previous = self.workspace.path.join("previous");
-                return Err(io::Error::other(format!(
-                    "Restore failed ({error}). Rollback failed ({rollback_error}). Previous notes are recoverable from {}",
-                    previous.display()
-                )).into());
+                return Err(AppError::RestoreRollbackFailed {
+                    restore: Box::new(error),
+                    rollback: rollback_error,
+                    previous: self.workspace.path.join("previous"),
+                });
             }
+            self.workspace.keep = false;
+            return Err(error);
         }
         self.workspace.keep = false;
         result
@@ -366,11 +368,14 @@ mod tests {
             &self,
             reload: impl FnOnce(&[PathBuf]) -> Result<(), AppError>,
         ) -> Result<(), AppError> {
+            self.prepare()?.publish(reload)
+        }
+
+        fn prepare(&self) -> Result<PreparedRestore, AppError> {
             prepare(&self.docs, |destination| {
                 fs::copy(&self.archive, destination)?;
                 Ok(())
-            })?
-            .publish(reload)
+            })
         }
 
         fn read(&self, name: &str) -> String {
@@ -549,6 +554,22 @@ mod tests {
     }
 
     #[test]
+    fn failed_later_publication_rolls_back_replacements_and_additions() {
+        let dir = TestDir::new(&[
+            ("note.txt", b"restored"),
+            ("new.txt", b"new"),
+            ("last.txt", b"last"),
+        ]);
+        let restore = dir.prepare().unwrap();
+        fs::remove_file(restore.workspace.path.join("incoming").join("last.txt")).unwrap();
+
+        let result = restore.publish::<()>(|_| panic!("must not reload"));
+
+        assert!(matches!(result, Err(AppError::Io(error)) if error.kind() == io::ErrorKind::NotFound));
+        dir.check_unchanged();
+    }
+
+    #[test]
     fn interrupted_reload_rolls_back_replacements_and_additions() {
         let dir = TestDir::new(&[("note.txt", b"restored"), ("new.txt", b"new")]);
         let result = dir.restore(|_| {
@@ -594,11 +615,10 @@ mod tests {
             })
             .unwrap()
             .path();
-        let previous = workspace.join("previous");
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains(&*previous.to_string_lossy()));
+        let previous = fs::canonicalize(workspace.join("previous")).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains(&*previous.to_string_lossy()));
+        assert!(matches!(error, AppError::RestoreRollbackFailed { previous: path, .. } if path == previous));
         assert_eq!(
             fs::read_to_string(previous.join("note.txt")).unwrap(),
             "old"

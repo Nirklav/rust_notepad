@@ -14,6 +14,7 @@ use crate::{windows, AppError, AppState};
 
 const FINISHED: Selector<SingleUse<Outcome>> = Selector::new("notepad.work_finished");
 const CONFIRM_EXIT: Selector<WindowId> = Selector::new("notepad.confirm_exit");
+const CHECK_EXIT_PROMPT: Selector<(WindowId, String)> = Selector::new("notepad.check_exit_prompt");
 
 enum Outcome {
     Saved(Option<(Config, Result<BackupArchive, AppError>)>),
@@ -28,7 +29,11 @@ enum Outcome {
 enum Exit {
     Waiting,
     Saving,
-    Confirming { window: WindowId, save_failed: bool },
+    Confirming {
+        window: WindowId,
+        save_failed: bool,
+        opened: bool,
+    },
     Approved,
 }
 
@@ -150,7 +155,8 @@ impl Delegate {
     fn approve_exit(&mut self, ctx: &mut DelegateCtx, state: &mut AppState) {
         self.exit = Some(Exit::Approved);
         state.editing_blocked = true;
-        ctx.submit_command(commands::CLOSE_ALL_WINDOWS);
+        // Druid can retain a pending entry after native window creation fails.
+        ctx.submit_command(commands::QUIT_APP);
     }
 
     fn fail(&mut self, ctx: &mut DelegateCtx, state: &mut AppState, message: String, saving: bool) {
@@ -167,17 +173,25 @@ impl Delegate {
             "Save locally and exit"
         };
         let prompt = windows::dialog_window::with_action(
-            message,
+            &message,
             label,
             |ctx, _state: &mut AppState, _env| {
                 ctx.submit_command(CONFIRM_EXIT.with(ctx.window_id()));
             },
         );
+        let window = prompt.id;
         self.exit = Some(Exit::Confirming {
-            window: prompt.id,
+            window,
             save_failed: saving,
+            opened: false,
         });
         ctx.new_window(prompt);
+        // Native creation can drain Druid's command queue again before window_added.
+        // Check from a posted idle callback after the current Windows message returns.
+        let sink = ctx.get_external_handle();
+        sink.clone().add_idle_callback::<AppState>(move |_| {
+            let _ = sink.submit_command(CHECK_EXIT_PROMPT, (window, message), Target::Global);
+        });
     }
 
     fn finished(&mut self, ctx: &mut DelegateCtx, state: &mut AppState, result: Outcome) {
@@ -286,8 +300,9 @@ impl Delegate {
                     Ok(tabs) => state.tabs.merge_restored(tabs),
                     Err(error) => {
                         self.exit = None;
-                        let queued_save = std::mem::take(&mut self.queued_save);
-                        let save_status = if queued_save {
+                        let save_status = if matches!(error, AppError::RestoreRollbackFailed { .. })
+                            && std::mem::take(&mut self.queued_save)
+                        {
                             " The queued save was canceled."
                         } else {
                             ""
@@ -349,6 +364,7 @@ impl AppDelegate<AppState> for Delegate {
             if let Some(Exit::Confirming {
                 window,
                 save_failed,
+                opened: true,
             }) = self.exit
             {
                 if *id == window {
@@ -358,6 +374,15 @@ impl AppDelegate<AppState> for Delegate {
                         self.save_for_exit(ctx, state, false);
                     }
                 }
+            }
+        } else if let Some((id, message)) = cmd.get(CHECK_EXIT_PROMPT) {
+            if matches!(self.exit, Some(Exit::Confirming { window, opened: false, .. }) if window == *id)
+            {
+                self.exit = None;
+                state.editing_blocked = false;
+                ctx.new_window(windows::information_window::new(format!(
+                    "Exit was canceled because the confirmation window could not open. {message}"
+                )));
             }
         } else if let Some(result) = cmd.get(FINISHED) {
             if let Some(result) = result.take() {
@@ -415,6 +440,11 @@ impl AppDelegate<AppState> for Delegate {
         _: &Env,
         ctx: &mut DelegateCtx,
     ) {
+        if let Some(Exit::Confirming { window, opened, .. }) = &mut self.exit {
+            if *window == id {
+                *opened = true;
+            }
+        }
         if self.main.is_none() {
             self.main = Some((id, handle));
             if self.activation.has_pending() {
