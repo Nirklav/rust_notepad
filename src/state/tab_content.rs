@@ -82,35 +82,80 @@ impl TabContent {
         }
     }
 
-    pub fn save(&self, file: &mut File) -> Result<bool, AppError> {
-        let r = match &self {
+    pub fn save(&self, file: &mut impl Write) -> Result<(), AppError> {
+        match self {
             TabContent::Clear { text } => {
-                file.write(text.as_bytes())?;
-                file.flush()?;
-                true
+                file.write_all(text.as_bytes())?;
             },
             TabContent::Opened { text, password } => {
-                file.write(&HEADER)?;
+                file.write_all(&HEADER)?;
 
-                let hash = hash::storage_build(&password)?;
-                file.write(&hash)?;
+                let hash = hash::storage_build(password)?;
+                file.write_all(&hash)?;
 
                 let iv = gen::iv()?;
-                file.write(&iv)?;
+                file.write_all(&iv)?;
 
-                let key = hash::cypher(&password);
+                let key = hash::cypher(password);
                 let mut aes = Aes::encryptor(&iv, &key);
                 let mut text_bytes = Cursor::new(text.as_bytes());
                 aes.write(&mut text_bytes, file)?;
-
-                file.flush()?;
-                true
             },
             TabContent::Closed { .. } => {
-                /*Nothing to do*/
-                false
+                return Err(AppError::internal("Cannot save closed file"));
             }
+        }
+        file.flush()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ShortWriter(Vec<u8>);
+
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let len = bytes.len().min(2);
+            self.0.extend_from_slice(&bytes[..len]);
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn saves_clear_and_protected_notes_through_short_writes() {
+        let text = "A note spanning multiple AES blocks.";
+        let clear = TabContent::Clear { text: text.to_string() };
+        let mut clear_output = ShortWriter::default();
+        clear.save(&mut clear_output).unwrap();
+        assert_eq!(clear_output.0, text.as_bytes());
+
+        let password = "test password";
+        let protected = TabContent::Opened {
+            text: text.to_string(),
+            password: password.to_string(),
         };
-        Ok(r)
+        let mut encrypted_output = ShortWriter::default();
+        protected.save(&mut encrypted_output).unwrap();
+
+        let mut encrypted = Cursor::new(encrypted_output.0);
+        let mut header = [0; HEADER.len()];
+        encrypted.read_exact(&mut header).unwrap();
+        assert_eq!(header, HEADER);
+        let mut hash = [0; hash::STORAGE_HASH_SIZE];
+        encrypted.read_exact(&mut hash).unwrap();
+        hash::storage_check(password, &hash).unwrap();
+        let mut iv = [0; 16];
+        encrypted.read_exact(&mut iv).unwrap();
+        let mut decrypted = ShortWriter::default();
+        Aes::decryptor(&iv, &hash::cypher(password)).write(&mut encrypted, &mut decrypted).unwrap();
+        assert_eq!(decrypted.0, text.as_bytes());
     }
 }

@@ -20,7 +20,10 @@ fn docs(path: &Path) -> Result<Vec<PathBuf>, AppError> {
     let mut docs = Vec::new();
     for entry_result in fs::read_dir(path)? {
         if let Ok(entry) = entry_result {
-            docs.push(entry.path());
+            let path = entry.path();
+            if !tab::Tab::is_save_temp(&path) {
+                docs.push(path);
+            }
         }
     }
 

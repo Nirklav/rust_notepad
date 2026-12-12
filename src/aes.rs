@@ -36,7 +36,7 @@ impl Aes {
             assert_eq!(in_ref_buf.remaining(), 0);
 
             let r = out_ref_buf.peek_read_buffer();
-            output.write(r.peek_remaining())?;
+            output.write_all(r.peek_remaining())?;
         }
 
         Ok(())
