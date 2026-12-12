@@ -8,6 +8,7 @@ use druid::{
 
 use crate::backups::{Backup, BackupArchive, PreparedRestore};
 use crate::commands::{MAKE_BACKUP, REQUEST_EXIT, RESTORE_BACKUP, SHOW_BACKUPS, SHOW_MAIN_WINDOW};
+use crate::ipc::ipc_command::WindowActivation;
 use crate::state::{self, config::Config, tab::Tab, tabs::Tabs};
 use crate::{windows, AppError, AppState};
 
@@ -33,15 +34,17 @@ enum Exit {
 
 pub struct Delegate {
     main: Option<(WindowId, WindowHandle)>,
+    activation: WindowActivation,
     exit: Option<Exit>,
     queued_save: bool,
     snapshot: Option<Tabs>,
 }
 
 impl Delegate {
-    pub fn new() -> Self {
+    pub fn new(activation: WindowActivation) -> Self {
         Self {
             main: None,
+            activation,
             exit: None,
             queued_save: false,
             snapshot: None,
@@ -386,8 +389,13 @@ impl AppDelegate<AppState> for Delegate {
                 ctx.new_window(windows::backup_window::new());
             }
         } else if cmd.is(SHOW_MAIN_WINDOW) {
-            if let Some((_, handle)) = &self.main {
-                handle.bring_to_front_and_focus();
+            if let (Some(acknowledge), Some((_, handle))) =
+                (self.activation.take_pending(), &self.main)
+            {
+                if self.exit != Some(Exit::Approved) {
+                    handle.bring_to_front_and_focus();
+                    let _ = acknowledge.send(());
+                }
             }
         } else if cmd.is(commands::SHOW_ABOUT) {
             if self.exit != Some(Exit::Approved) {
@@ -405,10 +413,13 @@ impl AppDelegate<AppState> for Delegate {
         handle: WindowHandle,
         _: &mut AppState,
         _: &Env,
-        _: &mut DelegateCtx,
+        ctx: &mut DelegateCtx,
     ) {
         if self.main.is_none() {
             self.main = Some((id, handle));
+            if self.activation.has_pending() {
+                ctx.submit_command(SHOW_MAIN_WINDOW);
+            }
         }
     }
 
