@@ -5,6 +5,7 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
+use crate::hash::{self, Fingerprint};
 
 // The leading byte cannot occur in UTF-8. The format version fixes both the
 // layout (marker, version, salt, nonce, ciphertext, tag) and the KDF parameters.
@@ -17,13 +18,39 @@ const SALT_START: usize = MARKER.len() + 1;
 const NONCE_START: usize = SALT_START + SALT_LEN;
 const HEADER_LEN: usize = NONCE_START + NONCE_LEN;
 
+#[derive(Clone)]
+pub(crate) struct EnvelopeFingerprint {
+    digest: Fingerprint,
+    len: u64,
+}
+
+impl EnvelopeFingerprint {
+    fn new(header: &[u8; HEADER_LEN], payload: &[u8]) -> Self {
+        Self {
+            digest: hash::fingerprint(&[header, payload]),
+            len: HEADER_LEN as u64 + payload.len() as u64,
+        }
+    }
+
+    pub(crate) fn matches(&self, reader: impl Read, len: u64) -> io::Result<bool> {
+        if len != self.len {
+            return Ok(false);
+        }
+        // Allow one extra byte to detect a file that grew after the length check.
+        Ok(hash::fingerprint_reader(reader.take(self.len + 1))? == self.digest)
+    }
+}
+
 pub fn validate(file: &mut (impl Read + Seek)) -> Result<(), AppError> {
     read_header(file)?;
     payload_len(file.seek(SeekFrom::End(0))?)?;
     Ok(())
 }
 
-pub fn open(file: &mut (impl Read + Seek), password: &str) -> Result<String, AppError> {
+pub fn open(
+    file: &mut (impl Read + Seek),
+    password: &str,
+) -> Result<(String, EnvelopeFingerprint), AppError> {
     let header = read_header(file)?;
     let len = payload_len(file.seek(SeekFrom::End(0))?)?;
     file.seek(SeekFrom::Start(HEADER_LEN as u64))?;
@@ -39,6 +66,7 @@ pub fn open(file: &mut (impl Read + Seek), password: &str) -> Result<String, App
         Ok(()) => return Err(AppError::InvalidEncryptedNote),
     }
 
+    let envelope = EnvelopeFingerprint::new(&header, &bytes);
     let nonce: [u8; NONCE_LEN] = header[NONCE_START..]
         .try_into()
         .map_err(|_| AppError::InvalidEncryptedNote)?;
@@ -46,7 +74,7 @@ pub fn open(file: &mut (impl Read + Seek), password: &str) -> Result<String, App
     cipher
         .decrypt_in_place(&nonce.into(), &header, &mut *bytes)
         .map_err(|_| AppError::NoteAuthenticationFailed)?;
-    decode_plaintext(bytes)
+    Ok((decode_plaintext(bytes)?, envelope))
 }
 
 pub(crate) fn decode_plaintext(mut bytes: Zeroizing<Vec<u8>>) -> Result<String, AppError> {
@@ -56,7 +84,11 @@ pub(crate) fn decode_plaintext(mut bytes: Zeroizing<Vec<u8>>) -> Result<String, 
     })
 }
 
-pub fn save(file: &mut impl Write, text: &str, password: &str) -> Result<(), AppError> {
+pub fn save(
+    file: &mut impl Write,
+    text: &str,
+    password: &str,
+) -> Result<EnvelopeFingerprint, AppError> {
     let plaintext_len = u64::try_from(text.len()).map_err(|_| AppError::NoteEncryptionFailed)?;
     if plaintext_len > P_MAX {
         return Err(AppError::NoteEncryptionFailed);
@@ -86,7 +118,7 @@ pub fn save(file: &mut impl Write, text: &str, password: &str) -> Result<(), App
 
     file.write_all(&header)?;
     file.write_all(&bytes)?;
-    Ok(())
+    Ok(EnvelopeFingerprint::new(&header, &bytes))
 }
 
 fn read_header(file: &mut (impl Read + Seek)) -> Result<[u8; HEADER_LEN], AppError> {

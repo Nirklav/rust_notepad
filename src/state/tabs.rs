@@ -6,7 +6,10 @@ use druid::Data;
 use druid::im::{HashMap, Vector};
 use crate::state;
 use crate::error::AppError;
-use crate::state::tab::Tab;
+use crate::state::tab::{SaveStamp, Tab};
+
+#[derive(Default)]
+pub(crate) struct SavedNotes(Vec<(u64, SaveStamp)>);
 
 #[derive(Clone, Data)]
 pub struct Tabs {
@@ -140,19 +143,41 @@ impl Tabs {
         self.to_remove.clear();
     }
 
-    pub(crate) fn save(&self) -> Result<(), AppError> {
-        for (_, tab) in &self.tabs {
-            tab.save()?;
-        }
-
-        for file_name in &self.to_remove {
-            match fs::remove_file(file_name) {
-                Ok(()) => (),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error.into()),
+    pub(crate) fn record_saved(&mut self, saved: SavedNotes) {
+        for (id, stamp) in saved.0 {
+            if let Some(tab) = self.tabs.get_mut(&id) {
+                // The editor may have changed the text after the worker took its snapshot.
+                tab.record_saved(stamp);
             }
         }
+    }
 
-        Ok(())
+    pub(crate) fn save(&self) -> (SavedNotes, Result<(), AppError>) {
+        match state::docs_path() {
+            Ok(path) => self.save_to(&path),
+            Err(error) => (SavedNotes::default(), Err(error)),
+        }
+    }
+
+    pub(super) fn save_to(&self, docs_path: &Path) -> (SavedNotes, Result<(), AppError>) {
+        let mut saved = SavedNotes::default();
+        let result = (|| {
+            for (id, tab) in &self.tabs {
+                if let Some(stamp) = tab.save_to(&docs_path.join(tab.file_name()))? {
+                    saved.0.push((*id, stamp));
+                }
+            }
+
+            for file_name in &self.to_remove {
+                match fs::remove_file(file_name) {
+                    Ok(()) => (),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+
+            Ok(())
+        })();
+        (saved, result)
     }
 }

@@ -5,12 +5,24 @@ use druid::Data;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
+use crate::encrypted_note::EnvelopeFingerprint;
+use crate::hash::Fingerprint;
 use crate::ui::password_text::PasswordText;
 use crate::{aes, encrypted_note, hash};
 
 const LEGACY_MARKER: [u8; 3] = *b"ENC";
 const LEGACY_HEADER_LEN: usize = LEGACY_MARKER.len() + hash::STORAGE_HASH_SIZE + aes::BLOCK_LEN;
 const UTF8_BUFFER_LEN: usize = 8 * 1024;
+
+#[cfg(test)]
+// Legacy header, fixed test salt and verifier, IV, and AES-CBC ciphertext.
+pub(super) const LEGACY_FIXTURE: &[u8] = b"ENC\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\
+    \xaf\xee\x97\xc0\xf7\x38\x80\xc7\xc8\x8a\x98\xbc\x6f\xbb\xef\x87\
+    \x21\x31\x29\x51\xab\x0a\x4e\x8d\xcd\x46\x3f\x92\x3d\xbb\xfb\xa0\
+    \x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\
+    \xdd\x9d\x95\x28\x3c\x3b\x32\xb6\x41\x7f\x03\x6d\xf6\x2c\x7f\x2d\
+    \x18\xa9\xfb\xb2\x73\x71\xe0\x71\x6a\x14\xff\xe8\x7e\x37\x40\xa0\
+    \x58\xdf\x73\x38\x84\x67\xf6\xd3\x28\x5e\xe5\x50\x2f\x2d\x7f\xb6";
 
 enum StoredNote {
     Unmarked,
@@ -135,25 +147,34 @@ impl TabContent {
         })
     }
 
-    pub fn open(&self, file: &mut (impl Read + Seek)) -> Result<Self, AppError> {
+    pub fn open(
+        &self,
+        file: &mut (impl Read + Seek),
+    ) -> Result<(Self, Option<EnvelopeFingerprint>), AppError> {
         let TabContent::Closed { password } = self else {
             return Err(AppError::internal("File is not closed"));
         };
         let password = password.value();
-        let text = match Self::read_format(file)? {
-            StoredNote::Authenticated => encrypted_note::open(file, password)?,
+        let (text, envelope) = match Self::read_format(file)? {
+            StoredNote::Authenticated => {
+                let (text, envelope) = encrypted_note::open(file, password)?;
+                (text, Some(envelope))
+            }
             StoredNote::Legacy(len) => {
                 file.seek(SeekFrom::Start(LEGACY_MARKER.len() as u64))?;
-                Self::open_legacy(file, password, len)?
+                (Self::open_legacy(file, password, len)?, None)
             }
             StoredNote::Unmarked | StoredNote::LegacyPrefixedText | StoredNote::MalformedLegacy => {
                 return Err(AppError::InvalidEncryptedNote);
             }
         };
-        Ok(TabContent::Opened {
-            text,
-            password: password.to_owned(),
-        })
+        Ok((
+            TabContent::Opened {
+                text,
+                password: password.to_owned(),
+            },
+            envelope,
+        ))
     }
 
     fn open_legacy(file: &mut impl Read, password: &str, len: u64) -> Result<String, AppError> {
@@ -168,14 +189,26 @@ impl TabContent {
         aes::decrypt(file, &iv, &key, len)
     }
 
-    pub fn save(&self, file: &mut impl Write) -> Result<(), AppError> {
-        match self {
-            TabContent::Clear { text } => file.write_all(text.as_bytes())?,
-            TabContent::Opened { text, password } => encrypted_note::save(file, text, password)?,
+    pub(super) fn protected_text_fingerprint(&self) -> Option<Fingerprint> {
+        let TabContent::Opened { text, .. } = self else {
+            return None;
+        };
+        Some(hash::fingerprint(&[text.as_bytes()]))
+    }
+
+    pub fn save(&self, file: &mut impl Write) -> Result<Option<EnvelopeFingerprint>, AppError> {
+        let envelope = match self {
+            TabContent::Clear { text } => {
+                file.write_all(text.as_bytes())?;
+                None
+            }
+            TabContent::Opened { text, password } => {
+                Some(encrypted_note::save(file, text, password)?)
+            }
             TabContent::Closed { .. } => return Err(AppError::internal("Cannot save closed file")),
-        }
+        };
         file.flush()?;
-        Ok(())
+        Ok(envelope)
     }
 }
 
@@ -261,7 +294,7 @@ mod tests {
             panic!("Expected a locked note");
         };
         *entry = PasswordText::from_str(password);
-        note.open(&mut input)
+        note.open(&mut input).map(|(note, _)| note)
     }
 
     #[test]
@@ -465,14 +498,7 @@ mod tests {
 
     #[test]
     fn unlocks_legacy_fixture_and_migrates_it_on_save() {
-        // Legacy header, fixed test salt and verifier, IV, and AES-CBC ciphertext.
-        let legacy = b"ENC\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\
-            \xaf\xee\x97\xc0\xf7\x38\x80\xc7\xc8\x8a\x98\xbc\x6f\xbb\xef\x87\
-            \x21\x31\x29\x51\xab\x0a\x4e\x8d\xcd\x46\x3f\x92\x3d\xbb\xfb\xa0\
-            \x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\
-            \xdd\x9d\x95\x28\x3c\x3b\x32\xb6\x41\x7f\x03\x6d\xf6\x2c\x7f\x2d\
-            \x18\xa9\xfb\xb2\x73\x71\xe0\x71\x6a\x14\xff\xe8\x7e\x37\x40\xa0\
-            \x58\xdf\x73\x38\x84\x67\xf6\xd3\x28\x5e\xe5\x50\x2f\x2d\x7f\xb6";
+        let legacy = LEGACY_FIXTURE;
         let password = "legacy passphrase";
         TabContent::validate_backup(&mut Cursor::new(legacy)).unwrap();
         assert!(matches!(
@@ -480,14 +506,14 @@ mod tests {
             Err(AppError::InvalidPassword)
         ));
         let mut input = CountedReader {
-            input: Cursor::new(legacy.as_slice()),
+            input: Cursor::new(legacy),
             bytes_read: 0,
             max_read: 3,
         };
         let locked = TabContent::Closed {
             password: PasswordText::from_str(password),
         };
-        let note = locked.open(&mut input).unwrap();
+        let (note, _) = locked.open(&mut input).unwrap();
         assert_eq!(
             note,
             protected("A legacy note for the migration test.", password)

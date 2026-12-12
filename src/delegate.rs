@@ -9,7 +9,12 @@ use druid::{
 use crate::backups::{Backup, BackupArchive, PreparedRestore};
 use crate::commands::{MAKE_BACKUP, REQUEST_EXIT, RESTORE_BACKUP, SHOW_BACKUPS, SHOW_MAIN_WINDOW};
 use crate::ipc::ipc_command::WindowActivation;
-use crate::state::{self, config::Config, tab::Tab, tabs::Tabs};
+use crate::state::{
+    self,
+    config::Config,
+    tab::Tab,
+    tabs::{SavedNotes, Tabs},
+};
 use crate::{windows, AppError, AppState};
 
 const FINISHED: Selector<SingleUse<Outcome>> = Selector::new("notepad.work_finished");
@@ -17,12 +22,18 @@ const CONFIRM_EXIT: Selector<WindowId> = Selector::new("notepad.confirm_exit");
 const CHECK_EXIT_PROMPT: Selector<(WindowId, String)> = Selector::new("notepad.check_exit_prompt");
 
 enum Outcome {
-    Saved(Option<(Config, Result<BackupArchive, AppError>)>),
-    SaveFailed(AppError),
+    Saved(SavedNotes, Option<(Config, Result<BackupArchive, AppError>)>),
+    SaveFailed(SavedNotes, AppError),
     Uploaded(Result<(), AppError>, Config),
     Staged(Result<PreparedRestore, AppError>),
-    Published(Result<Vec<Tab>, AppError>),
+    Published(SavedNotes, Result<Vec<Tab>, AppError>),
     Discarded,
+}
+
+impl Outcome {
+    fn save_failed(error: AppError) -> Self {
+        Self::SaveFailed(SavedNotes::default(), error)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,11 +114,16 @@ impl Delegate {
             state,
             message,
             true,
-            move || match tabs.save() {
-                Ok(()) => Outcome::Saved(config.map(|config| (config, BackupArchive::create()))),
-                Err(error) => Outcome::SaveFailed(error),
+            move || {
+                let (saved, result) = tabs.save();
+                match result {
+                    Ok(()) => {
+                        Outcome::Saved(saved, config.map(|config| (config, BackupArchive::create())))
+                    }
+                    Err(error) => Outcome::SaveFailed(saved, error),
+                }
             },
-            Outcome::SaveFailed,
+            Outcome::save_failed,
         );
     }
 
@@ -199,7 +215,8 @@ impl Delegate {
         state.tabs.set_disk_busy(false);
         let mut backup_current = false;
         match result {
-            Outcome::Saved(backup) => {
+            Outcome::Saved(saved, backup) => {
+                state.tabs.record_saved(saved);
                 state.tabs.saved();
                 if let Some((config, archive)) = backup {
                     match archive {
@@ -227,7 +244,8 @@ impl Delegate {
                     }
                 }
             }
-            Outcome::SaveFailed(error) => {
+            Outcome::SaveFailed(saved, error) => {
+                state.tabs.record_saved(saved);
                 self.fail(
                     ctx,
                     state,
@@ -259,14 +277,18 @@ impl Delegate {
                         "Applying restored notes…",
                         true,
                         move || {
-                            if let Err(error) = tabs.save() {
-                                return Outcome::SaveFailed(error);
+                            let (saved, result) = tabs.save();
+                            if let Err(error) = result {
+                                return Outcome::SaveFailed(saved, error);
                             }
-                            Outcome::Published(restore.publish(|paths| {
-                                paths.iter().map(|path| Tab::load(0, path)).collect()
-                            }))
+                            Outcome::Published(
+                                saved,
+                                restore.publish(|paths| {
+                                    paths.iter().map(|path| Tab::load(0, path)).collect()
+                                }),
+                            )
                         },
-                        Outcome::SaveFailed,
+                        Outcome::save_failed,
                     );
                 } else {
                     if self.exit.is_none() {
@@ -294,7 +316,8 @@ impl Delegate {
                 )));
             }
             Outcome::Staged(Err(_)) | Outcome::Discarded => (),
-            Outcome::Published(result) => {
+            Outcome::Published(saved, result) => {
+                state.tabs.record_saved(saved);
                 state.tabs.saved();
                 match result {
                     Ok(tabs) => state.tabs.merge_restored(tabs),

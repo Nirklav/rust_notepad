@@ -1,21 +1,79 @@
-use std::fs;
-use std::fs::File;
+use std::fmt;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use druid::{Data, Lens};
 use uuid::Uuid;
+use crate::encrypted_note::EnvelopeFingerprint;
 use crate::error::AppError;
+use crate::hash::Fingerprint;
 use crate::state;
 use crate::state::tab_content::TabContent;
 
 const SAVE_TEMP_PREFIX: &str = ".notepad-save-";
 const SAVE_TEMP_SUFFIX: &str = ".tmp";
 
-#[derive(Clone, Debug, Data, Lens, PartialEq)]
+#[derive(Clone)]
+pub(super) struct SaveStamp {
+    text: Fingerprint,
+    envelope: EnvelopeFingerprint,
+}
+
+impl SaveStamp {
+    fn matches_file(&self, path: &Path) -> io::Result<bool> {
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT;
+            use winapi::um::winnt::FILE_SHARE_READ;
+
+            // Hold the file against writes and replacement throughout the comparison.
+            File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?
+        };
+        #[cfg(not(windows))]
+        let file = {
+            if !state::is_regular_file(&fs::symlink_metadata(path)?) {
+                return Ok(false);
+            }
+            File::open(path)?
+        };
+
+        let metadata = file.metadata()?;
+        if !state::is_regular_file(&metadata) {
+            return Ok(false);
+        }
+        self.envelope.matches(file, metadata.len())
+    }
+}
+
+impl fmt::Debug for SaveStamp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SaveStamp { .. }")
+    }
+}
+
+#[derive(Clone, Debug, Data, Lens)]
 pub struct Tab {
     pub id: u64,
     pub name: String,
     filename: String,
-    pub content: TabContent
+    pub content: TabContent,
+    #[data(ignore)]
+    #[lens(ignore)]
+    save_stamp: Option<SaveStamp>,
+}
+
+impl PartialEq for Tab {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.name == other.name
+            && self.filename == other.filename
+            && self.content == other.content
+    }
 }
 
 impl Tab {
@@ -36,7 +94,8 @@ impl Tab {
             id,
             name,
             filename,
-            content: TabContent::new(password)?
+            content: TabContent::new(password)?,
+            save_stamp: None,
         })
     }
 
@@ -50,7 +109,8 @@ impl Tab {
             id,
             name: name.to_string(),
             filename: filename.to_string(),
-            content: TabContent::read(&mut file)?
+            content: TabContent::read(&mut file)?,
+            save_stamp: None,
         })
     }
 
@@ -60,22 +120,36 @@ impl Tab {
 
     pub fn update(&mut self, another: &Tab) {
         self.content = another.content.clone();
+        self.save_stamp = another.save_stamp.clone();
     }
 
     pub fn open(&mut self) -> Result<(), AppError> {
-        let path = self.path()?;
+        self.open_from(&self.path()?)
+    }
+
+    fn open_from(&mut self, path: &Path) -> Result<(), AppError> {
         let mut file = File::open(path)?;
-        self.content = self.content.open(&mut file)?;
+        let (content, envelope) = self.content.open(&mut file)?;
+        self.save_stamp = envelope.zip(content.protected_text_fingerprint())
+            .map(|(envelope, text)| SaveStamp { text, envelope });
+        self.content = content;
         Ok(())
     }
 
-    pub(super) fn save(&self) -> Result<(), AppError> {
-        self.save_to(&self.path()?)
+    pub(super) fn record_saved(&mut self, stamp: SaveStamp) {
+        self.save_stamp = Some(stamp);
     }
 
-    fn save_to(&self, path: &Path) -> Result<(), AppError> {
+    pub(super) fn save_to(&self, path: &Path) -> Result<Option<SaveStamp>, AppError> {
         if !self.opened() {
-            return Ok(());
+            return Ok(None);
+        }
+
+        let text = self.content.protected_text_fingerprint();
+        if let Some(stamp) = self.save_stamp.as_ref().filter(|stamp| Some(stamp.text) == text) {
+            if stamp.matches_file(path).unwrap_or(false) {
+                return Ok(None);
+            }
         }
 
         let saving_path = path.with_file_name(format!(
@@ -83,20 +157,18 @@ impl Tab {
             Uuid::new_v4()
         ));
         let mut saving_file = File::options().write(true).create_new(true).open(&saving_path)?;
-        let written = self.content.save(&mut saving_file)
-            .and_then(|()| saving_file.sync_all().map_err(AppError::from));
+        let written = self.content.save(&mut saving_file).and_then(|envelope| {
+            saving_file.sync_all()?;
+            Ok(envelope)
+        });
         drop(saving_file);
 
-        let result = written.and_then(|()| {
-            // An already-open note may have been moved or deleted since it was loaded.
-            let metadata = fs::symlink_metadata(path)?;
-            if !state::is_regular_file(&metadata) {
-                return Err(AppError::internal("The note is not a regular file"));
-            }
+        let result = written.and_then(|envelope| {
+            let metadata = note_metadata(path)?;
             state::preserve_permissions(path, &saving_path, &metadata)?;
             // A same-directory rename replaces the destination in one operation, including on Windows.
             fs::rename(&saving_path, path)?;
-            Ok(())
+            Ok(text.zip(envelope).map(|(text, envelope)| SaveStamp { text, envelope }))
         });
         if result.is_err() {
             let _ = fs::remove_file(&saving_path);
@@ -105,9 +177,8 @@ impl Tab {
     }
 
     pub fn remove(&self) -> Result<PathBuf, AppError> {
-        self.save()?;
-
         let path = self.path()?;
+        self.save_to(&path)?;
         let del_path = self.del_path()?;
 
         fs::rename(&path, &del_path)?;
@@ -143,9 +214,22 @@ impl Tab {
     }
 }
 
+fn note_metadata(path: &Path) -> Result<fs::Metadata, AppError> {
+    // An already-open note may have been moved or deleted since it was loaded.
+    let metadata = fs::symlink_metadata(path)?;
+    if !state::is_regular_file(&metadata) {
+        return Err(AppError::internal("The note is not a regular file"));
+    }
+    Ok(metadata)
+}
+
 #[cfg(test)]
 mod tests {
+    use druid::text::EditableText;
+
     use super::*;
+    use crate::encrypted_note;
+    use crate::state::{tab_content::LEGACY_FIXTURE, tabs::Tabs};
     use crate::ui::password_text::PasswordText;
 
     struct TestDir(PathBuf);
@@ -164,6 +248,113 @@ mod tests {
         }
     }
 
+    fn unlock(tab: &mut Tab, path: &Path, passphrase: &str) {
+        let TabContent::Closed { password } = &mut tab.content else {
+            panic!("Expected a locked note");
+        };
+        *password = PasswordText::from_str(passphrase);
+        tab.open_from(path).unwrap();
+    }
+
+    fn save_all(tabs: &mut Tabs, dir: &TestDir) {
+        let (saved, result) = tabs.save_to(&dir.0);
+        result.unwrap();
+        tabs.record_saved(saved);
+        tabs.saved();
+    }
+
+    #[test]
+    fn skips_unchanged_authenticated_note_and_checks_destination() {
+        let dir = TestDir::new();
+        let path = dir.0.join("note.txt");
+        let mut file = File::create(&path).unwrap();
+        encrypted_note::save(&mut file, "protected text", "passphrase").unwrap();
+        drop(file);
+
+        let original = fs::read(&path).unwrap();
+        let mut tabs = Tabs::load_from(&dir.0).unwrap();
+        unlock(tabs.get_mut(1), &path, "passphrase");
+        save_all(&mut tabs, &dir);
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        fs::remove_file(&path).unwrap();
+        let (saved, result) = tabs.save_to(&dir.0);
+        assert!(matches!(
+            result,
+            Err(AppError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        tabs.record_saved(saved);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+
+        // A same-length external edit may leave the authenticated header untouched.
+        let mut modified = original;
+        *modified.last_mut().unwrap() ^= 1;
+        fs::write(&path, &modified).unwrap();
+        save_all(&mut tabs, &dir);
+        let rewritten = fs::read(&path).unwrap();
+        assert_ne!(rewritten, modified);
+        let mut reopened = Tab::load(1, &path).unwrap();
+        unlock(&mut reopened, &path, "passphrase");
+        assert_eq!(reopened, *tabs.get(1));
+        save_all(&mut tabs, &dir);
+        assert_eq!(fs::read(&path).unwrap(), rewritten);
+    }
+
+    #[test]
+    fn save_completion_preserves_later_edits_and_writes_fresh_envelopes() {
+        let dir = TestDir::new();
+        let path = dir.0.join("note.txt");
+        File::create(&path).unwrap();
+        let mut tabs = Tabs::load_from(&dir.0).unwrap();
+        tabs.get_mut(1).content = TabContent::new(Some("passphrase".into())).unwrap();
+        let snapshot = tabs.clone();
+        let TabContent::Opened { text, .. } = &mut tabs.get_mut(1).content else {
+            panic!("Expected an open protected note");
+        };
+        *text = "typed during save".into();
+
+        let (saved, result) = snapshot.save_to(&dir.0);
+        result.unwrap();
+        tabs.record_saved(saved);
+        let first = fs::read(&path).unwrap();
+        let mut reopened = Tab::load(1, &path).unwrap();
+        unlock(&mut reopened, &path, "passphrase");
+        assert_eq!(&reopened, snapshot.get(1));
+        assert!(!tabs.same_notes(&snapshot));
+
+        save_all(&mut tabs, &dir);
+        let second = fs::read(&path).unwrap();
+        let salt_start = encrypted_note::MARKER.len() + 1;
+        let nonce_start = salt_start + 16;
+        let nonce_end = nonce_start + 12;
+        assert_ne!(first[salt_start..nonce_start], second[salt_start..nonce_start]);
+        assert_ne!(first[nonce_start..nonce_end], second[nonce_start..nonce_end]);
+        let mut reopened = Tab::load(1, &path).unwrap();
+        unlock(&mut reopened, &path, "passphrase");
+        assert_eq!(&reopened, tabs.get(1));
+        let snapshot = tabs.clone();
+        save_all(&mut tabs, &dir);
+        assert!(tabs.same_notes(&snapshot));
+        assert_eq!(fs::read(&path).unwrap(), second);
+    }
+
+    #[test]
+    fn migrates_an_unlocked_legacy_note_once() {
+        let dir = TestDir::new();
+        let path = dir.0.join("note.txt");
+        fs::write(&path, LEGACY_FIXTURE).unwrap();
+        let mut tabs = Tabs::load_from(&dir.0).unwrap();
+        unlock(tabs.get_mut(1), &path, "legacy passphrase");
+        let original = tabs.clone();
+
+        save_all(&mut tabs, &dir);
+        let migrated = fs::read(&path).unwrap();
+        assert!(migrated.starts_with(&encrypted_note::MARKER));
+        assert!(tabs.same_notes(&original));
+        save_all(&mut tabs, &dir);
+        assert_eq!(fs::read(&path).unwrap(), migrated);
+    }
+
     #[test]
     fn failed_replacement_preserves_destination_and_allows_retry() {
         let dir = TestDir::new();
@@ -173,6 +364,7 @@ mod tests {
             name: "note".to_string(),
             filename: "note.txt".to_string(),
             content: TabContent::Clear { text: "new note".to_string() },
+            save_stamp: None,
         };
 
         assert!(matches!(
@@ -227,6 +419,38 @@ mod tests {
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn authenticated_skip_falls_back_to_save_when_another_handle_can_write() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        use winapi::um::winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = TestDir::new();
+        let path = dir.0.join("note.txt");
+        let mut file = File::create(&path).unwrap();
+        encrypted_note::save(&mut file, "protected text", "passphrase").unwrap();
+        drop(file);
+        let original = fs::read(&path).unwrap();
+        let mut tab = Tab::load(1, &path).unwrap();
+        unlock(&mut tab, &path, "passphrase");
+
+        let writer = File::options()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        let error = tab.save_to(&path).unwrap_err();
+        assert!(matches!(&error, AppError::Io(error)
+            if matches!(error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION))), "{error:?}");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+
+        drop(writer);
+        assert!(tab.save_to(&path).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
     #[test]
     fn listing_excludes_new_save_temps_and_keeps_legacy_names() {
         let dir = TestDir::new();
@@ -248,6 +472,7 @@ mod tests {
             name: "note".to_string(),
             filename: "note.txt".to_string(),
             content: TabContent::Closed { password: PasswordText::new() },
+            save_stamp: None,
         };
 
         tab.save_to(&path).unwrap();

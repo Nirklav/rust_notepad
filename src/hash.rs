@@ -1,11 +1,42 @@
+use std::io::{self, Read};
+
 use crypto::digest::Digest;
 use crypto::hmac::Hmac;
+use crypto::sha2::Sha256;
 use crypto::sha3::Sha3;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
 
 pub const STORAGE_HASH_SIZE: usize = 48;
+pub(crate) type Fingerprint = [u8; 32];
+
+pub(crate) fn fingerprint(parts: &[&[u8]]) -> Fingerprint {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.input(part);
+    }
+    finish_fingerprint(hasher)
+}
+
+pub(crate) fn fingerprint_reader(mut reader: impl Read) -> io::Result<Fingerprint> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 8 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(finish_fingerprint(hasher)),
+            Ok(count) => hasher.input(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn finish_fingerprint(mut hasher: Sha256) -> Fingerprint {
+    let mut result = [0; 32];
+    hasher.result(&mut result);
+    result
+}
 
 const PRE_SALT: &str =
     "Bk8UdO46oAUe+nY1Dt5hMzazudCqegmrXta0/caJxQUjy6QcWU8FNbdAynFE+Qbyy6CYEY1sFfeTThN9IjU/u";
