@@ -491,9 +491,14 @@ mod tests {
 
     #[test]
     fn invalid_note_contents_fail_before_publication() {
-        let dir = TestDir::new(&[("note.txt", b"restored"), ("new.txt", &[0xff])]);
-        assert!(dir.restore(|| panic!("must not reload")).is_err());
-        dir.check_unchanged();
+        for contents in [b"\xff".as_slice(), b"ENC\xff"] {
+            let dir = TestDir::new(&[("note.txt", b"restored"), ("new.txt", contents)]);
+            assert!(matches!(
+                dir.restore(|| panic!("must not reload")),
+                Err(AppError::InvalidEncryptedNote)
+            ));
+            dir.check_unchanged();
+        }
     }
 
     #[test]

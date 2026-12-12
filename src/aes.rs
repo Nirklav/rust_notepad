@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 
 use crate::error::AppError;
 
-const BLOCK_LEN: usize = 16;
+pub(crate) const BLOCK_LEN: usize = 16;
 
 // AES-CBC is used only to read legacy notes.
 pub fn decrypt(

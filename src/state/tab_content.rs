@@ -1,4 +1,4 @@
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use druid::Data;
 
@@ -7,9 +7,14 @@ use crate::ui::password_text::PasswordText;
 use crate::{aes, encrypted_note, hash};
 
 const LEGACY_MARKER: [u8; 3] = *b"ENC";
+const LEGACY_HEADER_LEN: usize = LEGACY_MARKER.len() + hash::STORAGE_HASH_SIZE + aes::BLOCK_LEN;
+const UTF8_BUFFER_LEN: usize = 8 * 1024;
 
-enum ProtectedFormat {
+enum StoredNote {
+    Unmarked,
+    LegacyPrefixedText,
     Legacy,
+    MalformedLegacy,
     Authenticated,
 }
 
@@ -34,56 +39,76 @@ impl TabContent {
     }
 
     pub fn read(file: &mut (impl Read + Seek)) -> Result<Self, AppError> {
-        Self::read_content(file, false)
-    }
-
-    pub fn validate_backup(file: &mut (impl Read + Seek)) -> Result<(), AppError> {
-        Self::read_content(file, true)?;
-        Ok(())
-    }
-
-    fn read_content(file: &mut (impl Read + Seek), validate: bool) -> Result<Self, AppError> {
-        match Self::protected_format(file)? {
-            Some(format) => {
-                if validate && matches!(format, ProtectedFormat::Authenticated) {
-                    encrypted_note::validate(file)?;
-                }
-                Ok(TabContent::Closed {
-                    password: PasswordText::new(),
-                })
-            }
-            None => {
+        Ok(match Self::read_format(file)? {
+            StoredNote::Unmarked | StoredNote::LegacyPrefixedText => {
                 let mut text = String::new();
                 file.rewind()?;
                 file.read_to_string(&mut text)?;
-                Ok(TabContent::Clear { text })
+                TabContent::Clear { text }
             }
+            // Keep damaged encrypted notes locked so unlock can report the error in the UI.
+            StoredNote::Legacy | StoredNote::MalformedLegacy | StoredNote::Authenticated => {
+                TabContent::Closed {
+                    password: PasswordText::new(),
+                }
+            }
+        })
+    }
+
+    pub fn validate_backup(file: &mut (impl Read + Seek)) -> Result<(), AppError> {
+        match Self::read_format(file)? {
+            StoredNote::Unmarked => {
+                file.rewind()?;
+                if is_utf8(file)? {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 note").into())
+                }
+            }
+            StoredNote::LegacyPrefixedText | StoredNote::Legacy => Ok(()),
+            StoredNote::MalformedLegacy => Err(AppError::InvalidEncryptedNote),
+            StoredNote::Authenticated => encrypted_note::validate(file),
         }
     }
 
-    fn protected_format(
-        file: &mut (impl Read + Seek),
-    ) -> Result<Option<ProtectedFormat>, AppError> {
+    fn read_format(file: &mut (impl Read + Seek)) -> Result<StoredNote, AppError> {
         file.rewind()?;
         let mut header = [0; LEGACY_MARKER.len()];
         match file.read_exact(&mut header[..1]) {
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(StoredNote::Unmarked);
+            }
             result => result?,
         }
         if header[0] == encrypted_note::MARKER[0] {
-            // Keep damaged encrypted notes locked so unlock can report the error in the UI.
-            return Ok(Some(ProtectedFormat::Authenticated));
+            return Ok(StoredNote::Authenticated);
         }
-        if header[0] == LEGACY_MARKER[0] {
-            match file.read_exact(&mut header[1..]) {
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-                result => result?,
-            }
-            if header == LEGACY_MARKER {
-                return Ok(Some(ProtectedFormat::Legacy));
-            }
+        if header[0] != LEGACY_MARKER[0] {
+            return Ok(StoredNote::Unmarked);
         }
-        Ok(None)
+        match file.read_exact(&mut header[1..]) {
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(StoredNote::Unmarked);
+            }
+            result => result?,
+        }
+        if header != LEGACY_MARKER {
+            return Ok(StoredNote::Unmarked);
+        }
+
+        // A legacy envelope can also be valid UTF-8. Interpret those bytes as text.
+        if is_utf8(file)? {
+            return Ok(StoredNote::LegacyPrefixedText);
+        }
+        let len = file.seek(SeekFrom::End(0))?;
+        let valid_layout = len
+            .checked_sub(LEGACY_HEADER_LEN as u64)
+            .is_some_and(|len| len > 0 && len % aes::BLOCK_LEN as u64 == 0);
+        Ok(if valid_layout {
+            StoredNote::Legacy
+        } else {
+            StoredNote::MalformedLegacy
+        })
     }
 
     pub fn open(&self, file: &mut (impl Read + Seek)) -> Result<Self, AppError> {
@@ -91,10 +116,15 @@ impl TabContent {
             return Err(AppError::internal("File is not closed"));
         };
         let password = password.value();
-        let text = match Self::protected_format(file)? {
-            Some(ProtectedFormat::Authenticated) => encrypted_note::open(file, password)?,
-            Some(ProtectedFormat::Legacy) => Self::open_legacy(file, password)?,
-            None => return Err(AppError::InvalidEncryptedNote),
+        let text = match Self::read_format(file)? {
+            StoredNote::Authenticated => encrypted_note::open(file, password)?,
+            StoredNote::Legacy => {
+                file.seek(SeekFrom::Start(LEGACY_MARKER.len() as u64))?;
+                Self::open_legacy(file, password)?
+            }
+            StoredNote::Unmarked | StoredNote::LegacyPrefixedText | StoredNote::MalformedLegacy => {
+                return Err(AppError::InvalidEncryptedNote);
+            }
         };
         Ok(TabContent::Opened {
             text,
@@ -107,7 +137,7 @@ impl TabContent {
         file.read_exact(&mut verifier)?;
         hash::storage_check(password, &verifier)?;
 
-        let mut iv = [0; 16];
+        let mut iv = [0; aes::BLOCK_LEN];
         file.read_exact(&mut iv)?;
         let key = hash::cypher(password);
         aes::decrypt(file, &iv, &key)
@@ -124,6 +154,30 @@ impl TabContent {
     }
 }
 
+fn is_utf8(file: &mut impl Read) -> io::Result<bool> {
+    let mut buffer = [0; UTF8_BUFFER_LEN];
+    let mut pending = 0;
+    loop {
+        let count = match file.read(&mut buffer[pending..]) {
+            Ok(0) => return Ok(pending == 0),
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let bytes = &mut buffer[..pending + count];
+        match std::str::from_utf8(bytes) {
+            Ok(_) => pending = 0,
+            Err(error) if error.error_len().is_none() => {
+                // Carry the incomplete code point into the next read.
+                let incomplete = error.valid_up_to()..bytes.len();
+                pending = incomplete.len();
+                bytes.copy_within(incomplete, 0);
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
@@ -131,6 +185,25 @@ mod tests {
     use druid::text::EditableText;
 
     use super::*;
+
+    struct CountedReader<'a> {
+        input: Cursor<&'a [u8]>,
+        bytes_read: usize,
+    }
+
+    impl Read for CountedReader<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let count = self.input.read(buffer)?;
+            self.bytes_read += count;
+            Ok(count)
+        }
+    }
+
+    impl Seek for CountedReader<'_> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.input.seek(position)
+        }
+    }
 
     #[derive(Default)]
     struct ShortWriter(Vec<u8>);
@@ -162,6 +235,102 @@ mod tests {
         };
         *entry = PasswordText::from_str(password);
         note.open(&mut input)
+    }
+
+    #[test]
+    fn reads_and_validates_clear_text_with_legacy_marker() {
+        let suffix_len = LEGACY_HEADER_LEN + aes::BLOCK_LEN - LEGACY_MARKER.len();
+        let aligned = format!("ENC{}", "é".repeat(suffix_len / 'é'.len_utf8()));
+        assert_eq!(aligned.len(), LEGACY_HEADER_LEN + aes::BLOCK_LEN);
+
+        for text in ["", "E", "EN", "ENC", "ENClosed café 📝", &aligned] {
+            let mut input = Cursor::new(text.as_bytes());
+            let note = TabContent::read(&mut input).unwrap();
+            assert_eq!(note, TabContent::Clear { text: text.into() });
+            TabContent::validate_backup(&mut input).unwrap();
+            let mut saved = Vec::new();
+            note.save(&mut saved).unwrap();
+            assert_eq!(saved, text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn scans_utf8_with_a_code_point_split_across_reads() {
+        let text = format!("ENC{}📝", "a".repeat(UTF8_BUFFER_LEN - 1));
+        assert_eq!(
+            TabContent::read(&mut Cursor::new(text.as_bytes())).unwrap(),
+            TabContent::Clear { text: text.clone() }
+        );
+        TabContent::validate_backup(&mut Cursor::new(text.as_bytes())).unwrap();
+
+        let truncated = &text.as_bytes()[..text.len() - 1];
+        assert!(matches!(
+            TabContent::validate_backup(&mut Cursor::new(truncated)),
+            Err(AppError::InvalidEncryptedNote)
+        ));
+    }
+
+    #[test]
+    fn legacy_detection_stops_reading_after_an_invalid_utf8_chunk() {
+        let mut bytes = vec![0; LEGACY_HEADER_LEN + 2 * UTF8_BUFFER_LEN + 1];
+        bytes[..4].copy_from_slice(b"ENC\xff");
+        let scan_limit = LEGACY_MARKER.len() + UTF8_BUFFER_LEN;
+
+        for len in [bytes.len() - 1, bytes.len()] {
+            let mut input = CountedReader {
+                input: Cursor::new(&bytes[..len]),
+                bytes_read: 0,
+            };
+            let mut note = TabContent::read(&mut input).unwrap();
+            let TabContent::Closed { password } = &mut note else {
+                panic!("Expected a locked note");
+            };
+            assert!(input.bytes_read <= scan_limit);
+
+            input.bytes_read = 0;
+            let validation = TabContent::validate_backup(&mut input);
+            if len == bytes.len() {
+                assert!(matches!(validation, Err(AppError::InvalidEncryptedNote)));
+            } else {
+                validation.unwrap();
+            }
+            assert!(input.bytes_read <= scan_limit);
+
+            *password = PasswordText::from_str("wrong password");
+            input.bytes_read = 0;
+            let opened = note.open(&mut input);
+            if len == bytes.len() {
+                assert!(matches!(opened, Err(AppError::InvalidEncryptedNote)));
+            } else {
+                assert!(matches!(opened, Err(AppError::InvalidPassword)));
+            }
+            assert!(input.bytes_read <= scan_limit + hash::STORAGE_HASH_SIZE);
+        }
+    }
+
+    #[test]
+    fn malformed_legacy_binary_loads_locked_and_fails_unlock_and_backup_validation() {
+        let mut bytes = [0; LEGACY_HEADER_LEN + aes::BLOCK_LEN + 1];
+        bytes[..LEGACY_MARKER.len()].copy_from_slice(&LEGACY_MARKER);
+        bytes[LEGACY_MARKER.len()] = 0xff;
+
+        for len in [
+            LEGACY_MARKER.len() + 1,
+            LEGACY_HEADER_LEN - 1,
+            LEGACY_HEADER_LEN,
+            LEGACY_HEADER_LEN + aes::BLOCK_LEN - 1,
+            bytes.len(),
+        ] {
+            let payload = &bytes[..len];
+            assert!(matches!(
+                unlock(payload, "any password"),
+                Err(AppError::InvalidEncryptedNote)
+            ));
+            assert!(matches!(
+                TabContent::validate_backup(&mut Cursor::new(payload)),
+                Err(AppError::InvalidEncryptedNote)
+            ));
+        }
     }
 
     #[test]
@@ -256,6 +425,7 @@ mod tests {
             \x18\xa9\xfb\xb2\x73\x71\xe0\x71\x6a\x14\xff\xe8\x7e\x37\x40\xa0\
             \x58\xdf\x73\x38\x84\x67\xf6\xd3\x28\x5e\xe5\x50\x2f\x2d\x7f\xb6";
         let password = "legacy passphrase";
+        TabContent::validate_backup(&mut Cursor::new(legacy)).unwrap();
         assert!(matches!(
             unlock(legacy, "wrong password"),
             Err(AppError::InvalidPassword)
