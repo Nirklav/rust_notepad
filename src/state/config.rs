@@ -1,10 +1,9 @@
-use druid::Data;
 use std::fs::File;
 use std::path::PathBuf;
 use serde::{Serialize, Deserialize};
 use crate::{AppError, exe_directory};
 
-#[derive(Serialize, Deserialize, Debug, Clone, Data)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
     pub auto_backup: bool,
     pub backup_folder: String,

@@ -1,9 +1,7 @@
-use std::{fs, collections};
-use std::fs::File;
+use std::collections::HashMap;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
-use druid::Data;
-use druid::im::{HashMap, Vector};
 use crate::state;
 use crate::error::AppError;
 use crate::state::tab::{SaveStamp, Tab};
@@ -11,10 +9,10 @@ use crate::state::tab::{SaveStamp, Tab};
 #[derive(Default)]
 pub(crate) struct SavedNotes(Vec<(u64, SaveStamp)>);
 
-#[derive(Clone, Data)]
+#[derive(Clone)]
 pub struct Tabs {
     tabs: HashMap<u64, Tab>,
-    to_remove: Vector<String>,
+    to_remove: Vec<String>,
     rev: u64,
     disk_busy: bool,
 }
@@ -36,8 +34,8 @@ impl Tabs {
     pub(crate) fn load_from(docs_path: &Path) -> Result<Self, AppError> {
         let (rev, tabs) = Self::load_tabs(docs_path)?;
         Ok(Tabs {
-            tabs: HashMap::from(tabs),
-            to_remove: Vector::new(),
+            tabs,
+            to_remove: Vec::new(),
             rev,
             disk_busy: false,
         })
@@ -59,8 +57,8 @@ impl Tabs {
         }
     }
 
-    fn load_tabs(docs_path: &Path) -> Result<(u64, collections::HashMap<u64, Tab>), AppError> {
-        let mut tabs = collections::HashMap::new();
+    fn load_tabs(docs_path: &Path) -> Result<(u64, HashMap<u64, Tab>), AppError> {
+        let mut tabs = HashMap::new();
         let mut rev = 0;
         for path in state::docs(docs_path)? {
             rev += 1;
@@ -79,10 +77,6 @@ impl Tabs {
         keys
     }
 
-    pub fn rev(&self) -> u64 {
-        self.rev
-    }
-
     pub fn get(&self, key: u64) -> &Tab {
         self.tabs.get(&key).expect("Index error")
     }
@@ -91,9 +85,13 @@ impl Tabs {
         self.tabs.get_mut(&key).expect("Index error")
     }
 
-    pub fn add(&mut self, name: String, password: Option<String>) -> Result<(), AppError> {
+    pub fn has_name(&self, name: &str) -> bool {
+        self.tabs.values().any(|tab| tab.name == name)
+    }
+
+    pub fn add(&mut self, name: String, password: Option<String>) -> Result<u64, AppError> {
         self.ensure_disk_available()?;
-        for (_, tab) in &self.tabs {
+        for tab in self.tabs.values() {
             if tab.name == name {
                 return Err(AppError::FileAlreadyExist)
             }
@@ -101,9 +99,10 @@ impl Tabs {
 
         self.rev += 1;
         let tab = Tab::new(self.rev, name, password)?;
-        self.tabs.insert(tab.id, tab);
+        let id = tab.id;
+        self.tabs.insert(id, tab);
 
-        Ok(())
+        Ok(id)
     }
 
     pub fn remove(&mut self, key: u64) -> Result<(), AppError> {
@@ -115,7 +114,7 @@ impl Tabs {
             .to_string();
 
         self.tabs.remove(&key);
-        self.to_remove.push_back(file_name);
+        self.to_remove.push(file_name);
         self.rev += 1;
         Ok(())
     }
@@ -136,7 +135,7 @@ impl Tabs {
     }
 
     pub(crate) fn same_notes(&self, other: &Self) -> bool {
-        self.rev == other.rev && (self.tabs.ptr_eq(&other.tabs) || self.tabs == other.tabs)
+        self.rev == other.rev && self.tabs == other.tabs
     }
 
     pub(crate) fn saved(&mut self) {

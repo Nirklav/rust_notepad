@@ -1,10 +1,7 @@
 use std::sync::{mpsc, Arc, Mutex};
 
-use druid::{ExtEventSink, Target};
+use eframe::egui;
 use serde::{Deserialize, Serialize};
-
-use crate::commands;
-use crate::state::app_state::AppState;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum IpcCommand {
@@ -12,14 +9,9 @@ pub enum IpcCommand {
 }
 
 impl IpcCommand {
-    pub fn execute(
-        self,
-        activation: &WindowActivation,
-        sink: &ExtEventSink,
-        acknowledge: mpsc::Sender<()>,
-    ) {
+    pub fn execute(self, activation: &WindowActivation, acknowledge: mpsc::Sender<()>) {
         match self {
-            IpcCommand::ShowWindow => activation.request(sink, acknowledge),
+            IpcCommand::ShowWindow => activation.request(acknowledge),
         }
     }
 }
@@ -27,24 +19,28 @@ impl IpcCommand {
 #[derive(Clone, Default)]
 pub struct WindowActivation {
     pending: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+    egui_ctx: Arc<Mutex<Option<egui::Context>>>,
 }
 
 impl WindowActivation {
-    fn request(&self, sink: &ExtEventSink, acknowledge: mpsc::Sender<()>) {
-        let needs_wake = self
-            .pending
-            .lock()
-            .is_ok_and(|mut pending| pending.replace(acknowledge).is_none());
-        if !needs_wake {
-            return;
+    pub fn attach(&self, ctx: egui::Context) {
+        if let Ok(mut slot) = self.egui_ctx.lock() {
+            *slot = Some(ctx.clone());
         }
+        if self.has_pending() {
+            ctx.request_repaint();
+        }
+    }
 
-        let command_sink = sink.clone();
-        // Before the first idle handle, window_added schedules the pending request. Once
-        // the loop is live, submitting on the UI thread makes the wake run after queueing.
-        sink.add_idle_callback::<AppState>(move |_| {
-            let _ = command_sink.submit_command(commands::SHOW_MAIN_WINDOW, (), Target::Global);
-        });
+    fn request(&self, acknowledge: mpsc::Sender<()>) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.replace(acknowledge);
+        }
+        if let Ok(slot) = self.egui_ctx.lock() {
+            if let Some(ctx) = slot.as_ref() {
+                ctx.request_repaint();
+            }
+        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -58,22 +54,18 @@ impl WindowActivation {
 
 #[cfg(test)]
 mod tests {
-    use druid::{widget::Label, AppLauncher, WindowDesc};
-
     use super::*;
 
     #[test]
-    fn activation_survives_until_the_main_window_has_an_idle_handle() {
-        let launcher = AppLauncher::with_window(WindowDesc::new(Label::<AppState>::new("")));
-        let sink = launcher.get_external_handle();
+    fn activation_survives_until_the_main_window_is_attached() {
         let activation = WindowActivation::default();
         let startup = activation.clone();
 
         let (old, expired) = mpsc::channel();
-        IpcCommand::ShowWindow.execute(&activation, &sink, old);
+        IpcCommand::ShowWindow.execute(&activation, old);
 
         let (acknowledge, acknowledged) = mpsc::channel();
-        IpcCommand::ShowWindow.execute(&activation, &sink, acknowledge);
+        IpcCommand::ShowWindow.execute(&activation, acknowledge);
 
         assert!(startup.has_pending());
         assert_eq!(expired.try_recv(), Err(mpsc::TryRecvError::Disconnected));

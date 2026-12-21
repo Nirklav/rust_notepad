@@ -1,7 +1,6 @@
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use druid::Data;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
@@ -32,7 +31,7 @@ enum StoredNote {
     Authenticated,
 }
 
-#[derive(Clone, Data, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum TabContent {
     Clear { text: String },
     Opened { text: String, password: String },
@@ -239,8 +238,6 @@ fn is_utf8(file: &mut impl Read) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
-
-    use druid::text::EditableText;
 
     use super::*;
 

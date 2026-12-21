@@ -1,50 +1,65 @@
-use druid::widget::{Flex, Label, MainAxisAlignment, Padding, SizedBox};
-use druid::{Color, FontDescriptor, FontStyle, Widget, WidgetExt, WindowDesc};
-use druid_shell::piet::FontFamily;
-use crate::AppState;
-use crate::windows::primary_screen_center;
+use eframe::egui;
 
-pub fn new() -> WindowDesc<AppState> {
-    let size = (400.0, 95.0);
-    WindowDesc::new(ui())
-        .title("About")
-        .window_size(size)
-        .resizable(false)
-        .set_position(primary_screen_center(size))
-}
+use crate::ui::theme::{self, Palette};
 
-const LABEL_WIDTH : f64 = 80.0;
-const REPOSITORY : &str = "https://github.com/Nirklav/rust_notepad";
-const LICENSE : &str = "https://github.com/Nirklav/rust_notepad/blob/master/License.md";
+const REPOSITORY: &str = "https://github.com/Nirklav/rust_notepad";
+const LICENSE: &str = "https://github.com/Nirklav/rust_notepad/blob/master/License.md";
 
-pub fn ui() -> impl Widget<AppState> {
-    Padding::new(5.0, Flex::column()
-        .with_flex_child(Flex::row()
-            .with_child(SizedBox::new(Label::new("Repository:"))
-                .width(LABEL_WIDTH))
-            .with_spacer(5.0)
-            .with_child(Label::new(REPOSITORY)
-                .with_text_color(Color::rgb(0.4, 0.4, 0.8))
-                .with_font(FontDescriptor::new(FontFamily::default())
-                    .with_size(16.0)
-                    .with_style(FontStyle::Italic))
-                .on_click(|_ctx, _state: &mut AppState, _env| {
+pub fn show(ctx: &egui::Context, open: &mut bool) {
+    if !*open {
+        return;
+    }
+
+    let mut closed = false;
+    let modal_resp = egui::Modal::new(egui::Id::unique("about_modal")).show(ctx, |ui| {
+        let palette = Palette::for_visuals(ui.visuals());
+        ui.set_width(360.0);
+
+        ui.horizontal(|ui| {
+            ui.heading("Notepad");
+            ui.label(
+                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .color(palette.text_muted),
+            );
+        });
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new("Encrypted tabbed notepad with Google Drive backups.")
+                .color(palette.text_muted),
+        );
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        egui::Grid::new("about_grid")
+            .num_columns(2)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Repository:");
+                if ui.link(REPOSITORY).clicked() {
                     let _ = open::that(REPOSITORY);
-                })
-                .expand_width()), 1.0)
-        .with_spacer(5.0)
-        .with_flex_child(Flex::row()
-            .main_axis_alignment(MainAxisAlignment::Start)
-            .with_child(SizedBox::new(Label::new("License:"))
-                .width(LABEL_WIDTH))
-            .with_spacer(5.0)
-            .with_child(Label::new("MIT License")
-                .with_text_color(Color::rgb(0.4, 0.4, 0.8))
-                .with_font(FontDescriptor::new(FontFamily::default())
-                    .with_size(16.0)
-                    .with_style(FontStyle::Italic))
-                .on_click(|_ctx, _state: &mut AppState, _env| {
+                }
+                ui.end_row();
+
+                ui.label("License:");
+                if ui.link("MIT License").clicked() {
                     let _ = open::that(LICENSE);
-                })
-                .expand_width()), 1.0))
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, true, "Close", egui::vec2(80.0, 28.0)).clicked() {
+                    closed = true;
+                }
+            });
+        });
+    });
+
+    if modal_resp.should_close() || closed {
+        *open = false;
+    }
 }

@@ -1,64 +1,150 @@
-use druid::{lens, Widget, WidgetExt, WindowDesc};
-use druid::widget::{Align, Button, CrossAxisAlignment, Flex, Label, Padding, SizedBox, Switch, TextBox};
-use crate::commands::{MAKE_BACKUP, RESTORE_BACKUP};
-use crate::{AppState, windows};
-use crate::windows::primary_screen_center;
+use eframe::egui;
 
-pub fn new() -> WindowDesc<AppState> {
-    let size = (400.0, 200.0);
-    WindowDesc::new(ui())
-        .title("Backup")
-        .window_size(size)
-        .resizable(false)
-        .set_position(primary_screen_center(size))
+use crate::state::app_state::AppState;
+use crate::state::config::Config;
+use crate::ui::theme::{self, Palette};
+
+#[derive(Default)]
+pub struct BackupWindow {
+    pub open: bool,
+    draft: Option<Config>,
 }
 
-pub fn ui() -> impl Widget<AppState> {
-    Padding::new(10.0, Flex::column()
-        .cross_axis_alignment(CrossAxisAlignment::End)
-        .with_child(Align::left(Flex::row()
-            .with_child(SizedBox::new(Button::new("Make backup")
-                .on_click(|cx, _state: &mut AppState, _env| cx.submit_command(MAKE_BACKUP))
-                .disabled_if(|state, _| !state.operation_status.is_empty() || state.editing_blocked))
-                .width(120.0)
-                .height(30.0))
-            .with_spacer(10.0)
-            .with_child(SizedBox::new(Button::new("Restore backup")
-                .on_click(|cx, _state: &mut AppState, _env| cx.submit_command(RESTORE_BACKUP))
-                .disabled_if(|state, _| !state.operation_status.is_empty() || state.editing_blocked))
-                .width(120.0)
-                .height(30.0)))
-            .expand_width())
-        .with_child(Label::dynamic(|state: &AppState, _| state.operation_status.into()).expand_width())
-        .with_spacer(10.0)
-        .with_child(Flex::row()
-            .with_flex_child(Label::new("Backup after each save").expand_width(), 1.0)
-            .with_spacer(10.0)
-            .with_child(Switch::new()
-                .lens(lens!(AppState, config.auto_backup))))
-        .with_spacer(10.0)
-        .with_child(Flex::row()
-            .with_child(SizedBox::new(Label::new("Name")))
-            .with_spacer(10.0)
-            .with_flex_child(TextBox::new()
-                .lens(lens!(AppState, config.backup_folder))
-                .expand_width(), 1.0)
-            .with_spacer(5.0)
-            .with_child(Label::new("/"))
-            .with_spacer(5.0)
-            .with_flex_child(TextBox::new()
-                .lens(lens!(AppState, config.backup_file))
-                .expand_width(), 1.0))
-        .with_spacer(10.0)
-        .with_child(Flex::row()
-            .with_child(SizedBox::new(Button::new("Ok")
-                .on_click(|cx, state: &mut AppState, _env| {
-                    if let Err(e) = state.config.save() {
-                        let message = format!("Cannot save configs: {}", e);
-                        cx.new_window(windows::information_window::new(message));
+pub enum BackupAction {
+    None,
+    MakeBackup(Config),
+    RestoreBackup(Config),
+    SaveConfig(Config),
+}
+
+impl BackupWindow {
+    pub fn open(&mut self, config: &Config) {
+        if !self.open {
+            self.draft = Some(config.clone());
+        }
+        self.open = true;
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, state: &AppState) -> BackupAction {
+        if !self.open {
+            return BackupAction::None;
+        }
+
+        let draft = self.draft.get_or_insert_with(|| state.config.clone());
+        let mut action = BackupAction::None;
+        let mut canceled = false;
+        let busy = !state.operation_status.is_empty() || state.editing_blocked;
+
+        let modal_resp = egui::Modal::new(egui::Id::unique("backup_modal")).show(ctx, |ui| {
+            let palette = Palette::for_visuals(ui.visuals());
+            ui.set_width(410.0);
+
+            ui.heading("Google Drive Backup");
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.label(
+                egui::RichText::new("Actions")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let button_width = (ui.available_width() - 8.0) * 0.5;
+                if ui
+                    .add_enabled_ui(!busy, |ui| {
+                        ui.add_sized(
+                            egui::vec2(button_width, 30.0),
+                            egui::Button::new("Make backup"),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    action = BackupAction::MakeBackup(draft.clone());
+                }
+                if ui
+                    .add_enabled_ui(!busy, |ui| {
+                        ui.add_sized(
+                            egui::vec2(button_width, 30.0),
+                            egui::Button::new("Restore backup"),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    action = BackupAction::RestoreBackup(draft.clone());
+                }
+            });
+
+            if !state.operation_status.is_empty() {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new(state.operation_status)
+                            .small()
+                            .color(palette.text_muted),
+                    );
+                });
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(8.0);
+
+            ui.label(
+                egui::RichText::new("Settings")
+                    .small()
+                    .color(palette.text_muted),
+            );
+            ui.add_space(4.0);
+            ui.checkbox(&mut draft.auto_backup, "Backup automatically after each save");
+
+            ui.add_space(8.0);
+            egui::Grid::new("backup_settings_grid")
+                .num_columns(2)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Folder:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.backup_folder)
+                            .hint_text("Backups")
+                            .desired_width(320.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Archive:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.backup_file)
+                            .hint_text("notepad_backup.zip")
+                            .desired_width(320.0),
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::primary_button(ui, true, "Save", egui::vec2(84.0, 28.0)).clicked() {
+                        action = BackupAction::SaveConfig(draft.clone());
                     }
-                    cx.window().close()
-                }))
-                .width(80.0)
-                .height(30.0))))
+                    ui.add_space(4.0);
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(egui::vec2(76.0, 28.0)))
+                        .clicked()
+                    {
+                        canceled = true;
+                    }
+                });
+            });
+        });
+
+        if modal_resp.should_close() || canceled || matches!(action, BackupAction::SaveConfig(_)) {
+            self.open = false;
+            self.draft = None;
+        }
+        action
+    }
 }

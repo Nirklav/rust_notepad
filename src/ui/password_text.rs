@@ -1,18 +1,26 @@
-use std::borrow::Cow;
+use std::any::TypeId;
 use std::fmt;
 use std::ops::Range;
-use druid::Data;
-use druid::piet::{TextStorage as PietTextStorage};
-use druid::text::{EditableText, StringCursor, TextStorage};
+
+use eframe::egui;
+use eframe::egui::text::CharIndex;
+use eframe::egui::TextBuffer;
 use zeroize::{Zeroize, Zeroizing};
 
-#[derive(Data, Clone, PartialEq)]
-pub struct PasswordText {
-    clear: String,
-    hidden: String
+pub fn clear_edit_undoer(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+        state.clear_undoer();
+        state.store(ctx, id);
+    }
 }
 
 const PASSWORD_CHAR: char = '●';
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PasswordText {
+    clear: String,
+    hidden: String,
+}
 
 impl fmt::Debug for PasswordText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -30,8 +38,18 @@ impl PasswordText {
     pub fn new() -> Self {
         PasswordText {
             clear: String::new(),
-            hidden: String::new()
+            hidden: String::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn from_str(s: &str) -> Self {
+        let mut text = PasswordText {
+            clear: s.to_owned(),
+            hidden: String::new(),
+        };
+        text.sync_hidden();
+        text
     }
 
     pub fn value(&self) -> &str {
@@ -43,123 +61,73 @@ impl PasswordText {
         self.hidden.clear();
     }
 
-    fn set_hidden(&mut self) {
-        let target_len = self.clear
-            .chars()
-            .count();
-
-        loop {
-            let actual_len = self.hidden
-                .chars()
-                .count();
-
-            match actual_len {
-                x if x < target_len => self.hidden.push(PASSWORD_CHAR),
-                x if x > target_len => { self.hidden.pop(); },
-                _ => break
-            };
+    fn sync_hidden(&mut self) {
+        let target_len = self.clear.chars().count();
+        let mut actual_len = self.hidden.chars().count();
+        while actual_len < target_len {
+            self.hidden.push(PASSWORD_CHAR);
+            actual_len += 1;
+        }
+        while actual_len > target_len {
+            self.hidden.pop();
+            actual_len -= 1;
         }
     }
-}
 
-impl EditableText for PasswordText {
-    fn cursor(&self, position: usize) -> Option<StringCursor<'_>> {
-        <String as EditableText>::cursor(&self.hidden, position)
+    fn clear_byte_index(&self, char_index: CharIndex) -> usize {
+        self.clear
+            .char_indices()
+            .nth(char_index.0)
+            .map_or(self.clear.len(), |(byte_idx, _)| byte_idx)
     }
 
-    fn edit(&mut self, range: Range<usize>, new: impl Into<String>) {
-        let new = Zeroizing::new(new.into());
-        let password_char_len = PASSWORD_CHAR.len_utf8();
-        let symbols_start_index = range.start / password_char_len;
-        let symbols_end_index = range.end / password_char_len;
-        let mut start_index = 0;
-        let mut end_index = 0;
-
-        for (index, char) in self.clear.chars().enumerate() {
-            let len = char.len_utf8();
-
-            if symbols_start_index > index {
-                start_index += len;
-            }
-
-            if symbols_end_index > index {
-                end_index += len;
-            }
-        }
-
-        // Assemble the updated value separately so shrinking or growing the
-        // password cannot leave bytes in the previous allocation.
-        let replaced = &self.clear[start_index..end_index];
-        let mut updated = String::with_capacity(self.clear.len() - replaced.len() + new.len());
-        updated.push_str(&self.clear[..start_index]);
-        updated.push_str(&new);
-        updated.push_str(&self.clear[end_index..]);
+    fn replace_range_bytes(&mut self, range: Range<usize>, replacement: &str) {
+        let replacement = Zeroizing::new(replacement.to_owned());
+        let replaced_len = range.end - range.start;
+        let mut updated =
+            String::with_capacity(self.clear.len() - replaced_len + replacement.len());
+        updated.push_str(&self.clear[..range.start]);
+        updated.push_str(&replacement);
+        updated.push_str(&self.clear[range.end..]);
         self.clear.zeroize();
         self.clear = updated;
-        self.set_hidden();
-    }
-
-    fn slice(&self, range: Range<usize>) -> Option<Cow<'_, str>> {
-        <String as EditableText>::slice(&self.hidden, range)
-    }
-
-    fn len(&self) -> usize {
-        <String as EditableText>::len(&self.hidden)
-    }
-
-    fn prev_word_offset(&self, offset: usize) -> Option<usize> {
-        <String as EditableText>::prev_word_offset(&self.hidden, offset)
-    }
-
-    fn next_word_offset(&self, offset: usize) -> Option<usize> {
-        <String as EditableText>::next_word_offset(&self.hidden, offset)
-    }
-
-    fn prev_grapheme_offset(&self, offset: usize) -> Option<usize> {
-        <String as EditableText>::prev_grapheme_offset(&self.hidden, offset)
-    }
-
-    fn next_grapheme_offset(&self, offset: usize) -> Option<usize> {
-        <String as EditableText>::next_grapheme_offset(&self.hidden, offset)
-    }
-
-    fn prev_codepoint_offset(&self, offset: usize) -> Option<usize> {
-        <String as EditableText>::prev_codepoint_offset(&self.hidden, offset)
-    }
-
-    fn next_codepoint_offset(&self, offset: usize) -> Option<usize> {
-        <String as EditableText>::next_codepoint_offset(&self.hidden, offset)
-    }
-
-    fn preceding_line_break(&self, offset: usize) -> usize {
-        <String as EditableText>::preceding_line_break(&self.hidden, offset)
-    }
-
-    fn next_line_break(&self, offset: usize) -> usize {
-        <String as EditableText>::next_line_break(&self.hidden, offset)
-    }
-
-    fn is_empty(&self) -> bool {
-        <String as EditableText>::is_empty(&self.hidden)
-    }
-
-    fn from_str(s: &str) -> Self {
-        let mut text = PasswordText {
-            clear: <String as EditableText>::from_str(s),
-            hidden: String::new()
-        };
-        text.set_hidden();
-        text
+        self.sync_hidden();
     }
 }
 
-impl PietTextStorage for PasswordText {
+impl TextBuffer for PasswordText {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    /// Expose only the masked representation to egui so plaintext never enters
+    /// egui's layout cache, `prev_text`, or `TextEditState` undo history.
     fn as_str(&self) -> &str {
         &self.hidden
     }
-}
 
-impl TextStorage for PasswordText {}
+    fn insert_text(&mut self, text: &str, char_index: CharIndex) -> usize {
+        let byte_idx = self.clear_byte_index(char_index);
+        self.replace_range_bytes(byte_idx..byte_idx, text);
+        text.chars().count()
+    }
+
+    fn delete_char_range(&mut self, char_range: Range<CharIndex>) {
+        let start = self.clear_byte_index(char_range.start);
+        let end = self.clear_byte_index(char_range.end);
+        if start < end {
+            self.replace_range_bytes(start..end, "");
+        }
+    }
+
+    fn clear(&mut self) {
+        PasswordText::clear(self);
+    }
+
+    fn type_id(&self) -> TypeId {
+        TypeId::of::<Self>()
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -168,13 +136,15 @@ mod tests {
     #[test]
     fn editing_keeps_the_clear_value_and_mask_in_sync() {
         let mut password = PasswordText::from_str("é📝z");
-        let width = PASSWORD_CHAR.len_utf8();
-        password.edit(width..2 * width, "→b");
+        assert_eq!(password.as_str(), "●●●");
+
+        password.delete_char_range(CharIndex(1)..CharIndex(2));
+        password.insert_text("→b", CharIndex(1));
         assert_eq!(password.value(), "é→bz");
         assert_eq!(password.as_str(), "●●●●");
         assert_eq!(format!("{password:?}"), "PasswordText { .. }");
 
-        password.edit(0..2 * width, "");
+        password.delete_char_range(CharIndex(0)..CharIndex(2));
         assert_eq!(password.value(), "bz");
         assert_eq!(password.as_str(), "●●");
 

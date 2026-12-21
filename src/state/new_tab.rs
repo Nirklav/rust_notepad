@@ -1,7 +1,6 @@
-use druid::Data;
 use crate::ui::password_text::PasswordText;
 
-#[derive(Clone, Data)]
+#[derive(Clone)]
 pub struct NewTab {
     pub name: String,
     pub password: PasswordText,

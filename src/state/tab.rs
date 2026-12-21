@@ -2,7 +2,6 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use druid::{Data, Lens};
 use uuid::Uuid;
 use crate::encrypted_note::EnvelopeFingerprint;
 use crate::error::AppError;
@@ -56,14 +55,12 @@ impl fmt::Debug for SaveStamp {
     }
 }
 
-#[derive(Clone, Debug, Data, Lens)]
+#[derive(Clone, Debug)]
 pub struct Tab {
     pub id: u64,
     pub name: String,
     filename: String,
     pub content: TabContent,
-    #[data(ignore)]
-    #[lens(ignore)]
     save_stamp: Option<SaveStamp>,
 }
 
@@ -125,6 +122,20 @@ impl Tab {
 
     pub fn open(&mut self) -> Result<(), AppError> {
         self.open_from(&self.path()?)
+    }
+
+    pub fn lock(&mut self) -> Result<(), AppError> {
+        if !matches!(self.content, TabContent::Opened { .. }) {
+            return Ok(());
+        }
+        let path = self.path()?;
+        if let Some(stamp) = self.save_to(&path)? {
+            self.save_stamp = Some(stamp);
+        }
+        self.content = TabContent::Closed {
+            password: crate::ui::password_text::PasswordText::new(),
+        };
+        Ok(())
     }
 
     fn open_from(&mut self, path: &Path) -> Result<(), AppError> {
@@ -225,8 +236,6 @@ fn note_metadata(path: &Path) -> Result<fs::Metadata, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use druid::text::EditableText;
-
     use super::*;
     use crate::encrypted_note;
     use crate::state::{tab_content::LEGACY_FIXTURE, tabs::Tabs};

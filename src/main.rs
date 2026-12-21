@@ -2,19 +2,18 @@
 
 extern crate core;
 
+mod aes;
+mod app;
+mod backups;
+mod encrypted_note;
+mod error;
+mod gen;
+mod hash;
+mod ipc;
+mod secure;
 mod state;
 mod ui;
-mod error;
 mod windows;
-mod delegate;
-mod aes;
-mod encrypted_note;
-mod hash;
-mod gen;
-mod backups;
-mod commands;
-mod secure;
-mod ipc;
 
 use std::env;
 use std::error::Error;
@@ -23,11 +22,11 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use druid::AppLauncher;
+use eframe::egui;
 use named_lock::{NamedLock, NamedLockGuard};
 
+use crate::app::NotepadApp;
 use crate::backups::google_drive::GoogleDrive;
-use crate::delegate::Delegate;
 use crate::error::AppError;
 use crate::ipc::ipc_command::{IpcCommand, WindowActivation};
 use crate::ipc::Ipc;
@@ -41,13 +40,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Reserve the port before loading notes or creating the window.
     let listener = Ipc::bind();
-    let launcher = AppLauncher::with_window(windows::main_window::new());
-    let sink = launcher.get_external_handle();
     let activation = WindowActivation::default();
     let pending_activation = activation.clone();
     let _ipc = match listener.and_then(|listener| {
         Ipc::start(listener, move |command, acknowledge| {
-            command.execute(&pending_activation, &sink, acknowledge);
+            command.execute(&pending_activation, acknowledge);
         })
     }) {
         Ok(ipc) => Some(ipc),
@@ -57,10 +54,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     };
 
-    launcher
-        .log_to_console()
-        .delegate(Delegate::new(activation))
-        .launch(AppState::load()?)?;
+    let app_state = AppState::load()?;
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Notepad")
+        .with_inner_size([1000.0, 660.0])
+        .with_min_inner_size([520.0, 360.0]);
+    if let Some(icon) = ui::theme::load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Notepad",
+        options,
+        Box::new(move |cc| {
+            let dark_mode = cc.egui_ctx.global_style().visuals.dark_mode;
+            ui::theme::apply_theme(&cc.egui_ctx, dark_mode);
+            activation.attach(cc.egui_ctx.clone());
+            Ok(Box::new(NotepadApp::new(app_state, activation, dark_mode)))
+        }),
+    )?;
 
     Ok(())
 }
