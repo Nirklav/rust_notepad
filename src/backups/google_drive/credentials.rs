@@ -25,7 +25,12 @@ impl Credentials {
         self.save()
     }
 
-    pub fn update_access_token(&mut self, access_token: String, expires_in: i64) -> Result<(), AppError> {
+    pub fn update_access_token(
+        &mut self,
+        access_token: String,
+        expires_in: i64,
+        refresh_token: Option<String>,
+    ) -> Result<(), AppError> {
         let token = self.token
             .as_mut()
             .ok_or(AppError::internal("Token is empty"))?
@@ -35,6 +40,9 @@ impl Credentials {
 
         token.access_token = access_token;
         token.access_token_expired_at = now + Duration::seconds(expires_in);
+        if let Some(refresh_token) = refresh_token.filter(|t| !t.is_empty()) {
+            token.refresh_token = refresh_token;
+        }
 
         self.save()
     }
@@ -81,7 +89,7 @@ impl Credentials {
     pub fn is_token_expired(&self) -> bool {
         if let Some(token) = &self.token {
             let now = Utc::now();
-            token.value().access_token_expired_at < now
+            token.value().access_token_expired_at <= now + Duration::seconds(60)
         } else {
             false
         }
