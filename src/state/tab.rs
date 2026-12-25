@@ -11,6 +11,8 @@ use crate::state::tab_content::TabContent;
 
 const SAVE_TEMP_PREFIX: &str = ".notepad-save-";
 const SAVE_TEMP_SUFFIX: &str = ".tmp";
+const DELETE_TEMP_PREFIX: &str = ".notepad-del-";
+const DELETE_TEMP_SUFFIX: &str = ".tmp";
 
 #[derive(Clone)]
 pub(super) struct SaveStamp {
@@ -223,9 +225,16 @@ impl Tab {
     }
 
     pub fn remove(&self) -> Result<PathBuf, AppError> {
-        let path = self.path()?;
-        self.save_to(&path)?;
-        let del_path = self.del_path()?;
+        let dir = state::docs_path()?;
+        self.remove_in(&dir)
+    }
+
+    pub(super) fn remove_in(&self, dir: &Path) -> Result<PathBuf, AppError> {
+        let path = dir.join(&self.filename);
+        let del_path = path.with_file_name(format!(
+            "{DELETE_TEMP_PREFIX}{}{DELETE_TEMP_SUFFIX}",
+            Uuid::new_v4()
+        ));
 
         fs::rename(&path, &del_path)?;
 
@@ -241,22 +250,6 @@ impl Tab {
 
     fn path(&self) -> Result<PathBuf, AppError> {
         Ok(state::docs_path()?.join(&self.filename))
-    }
-
-    fn del_path(&self) -> Result<PathBuf, AppError> {
-        let live = self.path()?;
-        let stem = live.file_stem().and_then(|name| name.to_str())
-            .ok_or_else(|| AppError::internal("Invalid note filename"))?;
-        let mut index = 0;
-        loop {
-            let path = live.with_file_name(format!("{stem}.{index}.del.txt"));
-
-            if !path.exists() {
-                return Ok(path);
-            }
-
-            index += 1;
-        }
     }
 }
 
@@ -550,6 +543,54 @@ mod tests {
         let dir = TestDir::new();
         let result = Tab::new_in(1, "empty_pw".to_string(), Some(String::new()), &dir.0);
         assert!(matches!(result, Err(AppError::InvalidPassword)));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn remove_in_moves_note_to_excluded_temp_without_rewriting() {
+        let dir = TestDir::new();
+        let mut tab = Tab::new_in(1, "secret".to_string(), Some("passphrase".to_string()), &dir.0)
+            .unwrap();
+        let path = dir.0.join("secret.txt");
+        let original = fs::read(&path).unwrap();
+
+        let TabContent::Opened { text, .. } = &mut tab.content else {
+            panic!("Expected an open protected note");
+        };
+        *text = "unsaved edit that must not be written".into();
+
+        let del_path = tab.remove_in(&dir.0).unwrap();
+        assert!(!path.exists());
+        assert!(del_path.exists());
+        assert_eq!(del_path.parent(), Some(dir.0.as_path()));
+        let del_name = del_path.file_name().unwrap().to_str().unwrap();
+        assert!(del_name.starts_with(DELETE_TEMP_PREFIX));
+        assert!(del_name.ends_with(DELETE_TEMP_SUFFIX));
+        assert_eq!(fs::read(&del_path).unwrap(), original);
+        assert!(state::docs(&dir.0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_to_deletes_staged_delete_temp_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("note.txt");
+        fs::write(&path, "temporary note").unwrap();
+
+        let mut tabs = Tabs::load_from(&dir.0).unwrap();
+        tabs.remove_in(1, &dir.0).unwrap();
+
+        assert!(!path.exists());
+        assert!(state::docs(&dir.0).unwrap().is_empty());
+        let entries: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let staged_name = entries[0].file_name().unwrap().to_str().unwrap();
+        assert!(staged_name.starts_with(DELETE_TEMP_PREFIX));
+        assert!(staged_name.ends_with(DELETE_TEMP_SUFFIX));
+
+        save_all(&mut tabs, &dir);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
     }
 }

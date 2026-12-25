@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use crate::state;
 use crate::error::AppError;
 use crate::state::tab::{SaveStamp, Tab};
@@ -12,7 +12,7 @@ pub(crate) struct SavedNotes(Vec<(u64, SaveStamp)>);
 #[derive(Clone)]
 pub struct Tabs {
     tabs: HashMap<u64, Tab>,
-    to_remove: Vec<String>,
+    to_remove: Vec<PathBuf>,
     rev: u64,
     disk_busy: bool,
 }
@@ -109,12 +109,21 @@ impl Tabs {
         self.ensure_disk_available()?;
         let tab = self.tabs.get(&key).ok_or(AppError::internal("The note is already closed"))?;
         let path = tab.remove()?;
-        let file_name = path
-            .to_str().ok_or(AppError::internal("Invalid file name"))?
-            .to_string();
 
         self.tabs.remove(&key);
-        self.to_remove.push(file_name);
+        self.to_remove.push(path);
+        self.rev += 1;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove_in(&mut self, key: u64, dir: &Path) -> Result<(), AppError> {
+        self.ensure_disk_available()?;
+        let tab = self.tabs.get(&key).ok_or(AppError::internal("The note is already closed"))?;
+        let path = tab.remove_in(dir)?;
+
+        self.tabs.remove(&key);
+        self.to_remove.push(path);
         self.rev += 1;
         Ok(())
     }
@@ -167,8 +176,8 @@ impl Tabs {
                 }
             }
 
-            for file_name in &self.to_remove {
-                match fs::remove_file(file_name) {
+            for path in &self.to_remove {
+                match fs::remove_file(path) {
                     Ok(()) => (),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => (),
                     Err(error) => return Err(error.into()),
