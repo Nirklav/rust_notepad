@@ -128,9 +128,9 @@ impl GoogleDrive {
 
         Self::assert_success(&resp)?;
 
-        let raw: RawToken = resp.json()?;
-        let access_token = raw.access_token.ok_or(AppError::internal("Access token is empty"))?;
-        self.credentials.update_access_token(access_token, raw.expires_in, raw.refresh_token)?;
+        let mut raw: RawToken = resp.json()?;
+        let access_token = raw.access_token.take().ok_or(AppError::internal("Access token is empty"))?;
+        self.credentials.update_access_token(access_token, raw.expires_in, raw.refresh_token.take())?;
         Ok(())
     }
 }

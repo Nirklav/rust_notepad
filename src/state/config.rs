@@ -1,9 +1,10 @@
-use std::fs::File;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use serde::{Serialize, Deserialize};
+use uuid::Uuid;
 use crate::{AppError, exe_directory};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub auto_backup: bool,
     pub backup_folder: String,
@@ -22,20 +23,90 @@ impl Config {
                 backup_folder: "Backups".to_string(),
                 backup_file: "notepad_backup.zip".to_string()
             };
-            let file = File::create(config_path)?;
-            serde_json::to_writer_pretty(file, &empty)?;
+            empty.save_to(&config_path)?;
             Ok(empty)
         }
     }
 
     pub fn save(&self) -> Result<(), AppError> {
         let config_path = Config::config_path()?;
-        let file = File::create(config_path)?;
-        serde_json::to_writer_pretty(file, self)?;
-        Ok(())
+        self.save_to(&config_path)
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), AppError> {
+        let temp_path = path.with_file_name(format!(".config-{}.tmp", Uuid::new_v4()));
+        let file = File::options().write(true).create_new(true).open(&temp_path)?;
+        let written = serde_json::to_writer_pretty(&file, self)
+            .map_err(AppError::from)
+            .and_then(|()| {
+                file.sync_all()?;
+                Ok(())
+            });
+        drop(file);
+
+        let result = written.and_then(|()| {
+            fs::rename(&temp_path, path)?;
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result
     }
 
     fn config_path() -> Result<PathBuf, AppError> {
         Ok(exe_directory()?.join("config.json"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("notepad-config-test-{}", Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn save_to_writes_atomically_and_cleans_up_temp_on_failure() {
+        let dir = TestDir::new();
+        let path = dir.0.join("config.json");
+        let first = Config {
+            auto_backup: false,
+            backup_folder: "Backups".to_string(),
+            backup_file: "notepad_backup.zip".to_string(),
+        };
+
+        first.save_to(&path).unwrap();
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        let loaded: Config = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(loaded, first);
+
+        let second = Config {
+            auto_backup: true,
+            backup_folder: "MyBackups".to_string(),
+            backup_file: "notes.zip".to_string(),
+        };
+        second.save_to(&path).unwrap();
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+        let reloaded: Config = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        assert_eq!(reloaded, second);
+
+        let dir_target = dir.0.join("dir-target");
+        fs::create_dir(&dir_target).unwrap();
+        assert!(second.save_to(&dir_target).is_err());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
     }
 }

@@ -1,4 +1,6 @@
+#[cfg(windows)]
 pub mod windows;
+#[cfg(not(windows))]
 pub mod cross;
 
 use std::fmt;
@@ -8,8 +10,12 @@ use base64::Engine;
 use base64::engine::general_purpose;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use serde::de::{DeserializeOwned, Visitor};
+use zeroize::Zeroizing;
 use crate::AppError;
+#[cfg(windows)]
 use crate::secure::windows::WindowsCryptBackend;
+#[cfg(not(windows))]
+use crate::secure::cross::CrossCryptBackend;
 
 macro_rules! tri {
     ($i:ident, $e:expr $(,)?) => {
@@ -43,7 +49,7 @@ impl<B, V> _Secure<B, V>
 {
     pub fn new(value: V) -> Self {
         _Secure {
-            backend: PhantomData::default(),
+            backend: PhantomData,
             value
         }
     }
@@ -66,8 +72,8 @@ impl<B, V> Serialize for _Secure<B, V>
         where
             S: Serializer
     {
-        let mut json = tri!(ser, serde_json::to_string(&self.value));
-        let encrypted = tri!(ser, B::crypt(unsafe { json.as_bytes_mut() }));
+        let mut json = Zeroizing::new(tri!(ser, serde_json::to_vec(&self.value)));
+        let encrypted = tri!(ser, B::crypt(&mut json));
         let base64 = general_purpose::STANDARD.encode(encrypted);
         serializer.serialize_str(&base64)
     }
@@ -84,7 +90,7 @@ impl<'de, B, V> Deserialize<'de> for _Secure<B, V>
     {
         let base64 = deserializer.deserialize_string(StringVisitor)?;
         let mut bytes = tri!(de, general_purpose::STANDARD.decode(base64));
-        let decrypted = tri!(de, B::decrypt(&mut bytes));
+        let decrypted = Zeroizing::new(tri!(de, B::decrypt(&mut bytes)));
         let value = tri!(de, serde_json::from_slice::<V>(&decrypted));
         Ok(_Secure::new(value))
     }

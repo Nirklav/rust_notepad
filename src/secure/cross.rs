@@ -1,6 +1,7 @@
 use crate::AppError;
 use crate::secure::CryptBackend;
 
+#[derive(Debug)]
 pub struct CrossCryptBackend;
 
 impl CryptBackend for CrossCryptBackend {
