@@ -40,6 +40,8 @@ enum Outcome {
     Staged(Result<PreparedRestore, AppError>),
     Published(SavedNotes, Result<Vec<Tab>, AppError>),
     Discarded,
+    Unlocked(u64, Result<Tab, AppError>),
+    Locked(u64, Result<Tab, AppError>),
 }
 
 impl Outcome {
@@ -239,6 +241,28 @@ impl NotepadApp {
         );
     }
 
+    fn start_unlock(&mut self, ctx: &egui::Context, key: u64) {
+        if !self.state.operation_status.is_empty()
+            || self.state.editing_blocked
+            || self.state.tabs.disk_busy()
+            || self.exit.is_some()
+        {
+            return;
+        }
+        let mut tab = self.state.tabs.get(key).clone();
+        self.state.editing_blocked = true;
+        self.spawn(
+            ctx,
+            "Unlocking note…",
+            true,
+            move || {
+                let res = tab.open().map(|()| tab);
+                Outcome::Unlocked(key, res)
+            },
+            move |error| Outcome::Unlocked(key, Err(error)),
+        );
+    }
+
     fn request_save(&mut self, ctx: &egui::Context) {
         if self.exit.is_none() {
             if self.state.operation_status.is_empty() {
@@ -430,6 +454,32 @@ impl NotepadApp {
                     }
                 }
             }
+            Outcome::Unlocked(key, Ok(unlocked_tab)) => {
+                if self.state.tabs.keys().contains(&key) {
+                    self.state.tabs.get_mut(key).update(&unlocked_tab);
+                }
+                self.unlock_error = None;
+                self.last_focused_closed_tab = None;
+            }
+            Outcome::Unlocked(key, Err(error)) => {
+                if self.exit.is_none() {
+                    self.unlock_error = Some((key, error.to_string()));
+                    self.last_focused_closed_tab = None;
+                }
+            }
+            Outcome::Locked(key, Ok(locked_tab)) => {
+                if self.state.tabs.keys().contains(&key) {
+                    self.state.tabs.get_mut(key).update(&locked_tab);
+                }
+                self.last_focused_closed_tab = None;
+                self.unlock_error = None;
+                self.set_notice("Note locked");
+            }
+            Outcome::Locked(_, Err(error)) => {
+                if self.exit.is_none() {
+                    self.show_error(format!("Could not lock note: {error}"));
+                }
+            }
         }
 
         self.snapshot = None;
@@ -465,17 +515,26 @@ impl NotepadApp {
         });
     }
 
-    fn lock_tab(&mut self, key: u64) {
-        if self.state.editing_blocked || self.state.tabs.disk_busy() {
+    fn lock_tab(&mut self, ctx: &egui::Context, key: u64) {
+        if !self.state.operation_status.is_empty()
+            || self.state.editing_blocked
+            || self.state.tabs.disk_busy()
+            || self.exit.is_some()
+        {
             return;
         }
-        if let Err(error) = self.state.tabs.get_mut(key).lock() {
-            self.show_error(format!("Could not lock note: {error}"));
-        } else {
-            self.last_focused_closed_tab = None;
-            self.unlock_error = None;
-            self.set_notice("Note locked");
-        }
+        let mut tab = self.state.tabs.get(key).clone();
+        self.state.editing_blocked = true;
+        self.spawn(
+            ctx,
+            "Locking note…",
+            true,
+            move || {
+                let res = tab.lock().map(|()| tab);
+                Outcome::Locked(key, res)
+            },
+            move |error| Outcome::Locked(key, Err(error)),
+        );
     }
 
     fn show_menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -579,9 +638,11 @@ impl NotepadApp {
     }
 
     fn show_tabs_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let keys = self.state.tabs.keys();
         let disk_busy = self.state.tabs.disk_busy();
         let editing_blocked = self.state.editing_blocked;
+        let operation_busy = !self.state.operation_status.is_empty();
         let palette = Palette::for_visuals(ui.visuals());
 
         let mut tab_to_remove: Option<u64> = None;
@@ -712,7 +773,10 @@ impl NotepadApp {
                                     tab_interact.context_menu(|ui| {
                                         if lock_state == Some(false)
                                             && ui
-                                                .add_enabled(!disk_busy, egui::Button::new("Lock note"))
+                                                .add_enabled(
+                                                    !disk_busy && !operation_busy,
+                                                    egui::Button::new("Lock note"),
+                                                )
                                                 .clicked()
                                         {
                                             tab_to_lock = Some(key);
@@ -783,7 +847,7 @@ impl NotepadApp {
             });
 
         if let Some(key) = tab_to_lock {
-            self.lock_tab(key);
+            self.lock_tab(&ctx, key);
         }
         if let Some(key) = tab_to_remove {
             self.request_remove_tab(key);
@@ -794,6 +858,7 @@ impl NotepadApp {
     }
 
     fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let palette = Palette::for_visuals(ui.visuals());
         let now = Instant::now();
         if self
@@ -828,6 +893,7 @@ impl NotepadApp {
 
         let editing_blocked = self.state.editing_blocked;
         let disk_busy = self.state.tabs.disk_busy();
+        let operation_busy = !self.state.operation_status.is_empty();
 
         egui::Panel::bottom("status_bar")
             .frame(
@@ -906,7 +972,7 @@ impl NotepadApp {
                                 );
                                 if ui
                                     .add_enabled(
-                                        !editing_blocked && !disk_busy,
+                                        !editing_blocked && !disk_busy && !operation_busy,
                                         egui::Button::new(
                                             egui::RichText::new("Lock")
                                                 .small()
@@ -927,13 +993,14 @@ impl NotepadApp {
 
         if lock_active {
             if let Some((key, _, _, _)) = active_meta {
-                self.lock_tab(key);
+                self.lock_tab(&ctx, key);
             }
         }
     }
 
     fn show_editor(&mut self, ui: &mut egui::Ui) {
         let editing_blocked = self.state.editing_blocked;
+        let operation_busy = !self.state.operation_status.is_empty();
         let active_tab = self.active_tab;
         let can_autofocus_password = !editing_blocked && !self.has_modal();
         let palette = Palette::for_visuals(ui.visuals());
@@ -1167,13 +1234,13 @@ impl NotepadApp {
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                         let clicked = theme::primary_button(
                                             ui,
-                                            !editing_blocked,
+                                            !editing_blocked && !operation_busy,
                                             "Unlock",
                                             egui::vec2(ui.available_width(), 32.0),
                                         )
                                         .clicked();
 
-                                        if !editing_blocked && (enter || clicked) {
+                                        if !editing_blocked && !operation_busy && (enter || clicked) {
                                             should_unlock = true;
                                         }
                                     });
@@ -1182,12 +1249,7 @@ impl NotepadApp {
                     }
 
                     if should_unlock {
-                        if let Err(error) = tab.open() {
-                            self.unlock_error = Some((key, error.to_string()));
-                            self.last_focused_closed_tab = None;
-                        } else {
-                            self.unlock_error = None;
-                        }
+                        self.start_unlock(&ctx, key);
                     }
                 });
             });
