@@ -242,10 +242,7 @@ impl Tab {
     }
 
     pub fn opened(&self) -> bool {
-        match &self.content {
-            TabContent::Closed { .. } => false,
-            _ => true
-        }
+        !matches!(&self.content, TabContent::Closed { .. })
     }
 
     fn path(&self) -> Result<PathBuf, AppError> {

@@ -180,6 +180,7 @@ pub fn apply_native_titlebar_theme(dark_mode: bool) {
 }
 
 #[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
 mod windows_titlebar {
     use std::ffi::c_void;
     use std::mem::size_of;

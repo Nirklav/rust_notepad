@@ -1,7 +1,5 @@
 #![windows_subsystem = "windows"]
 
-extern crate core;
-
 mod aes;
 mod app;
 mod backups;

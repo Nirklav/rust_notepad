@@ -70,7 +70,7 @@ impl Tabs {
 
     pub fn keys(&self) -> Vec<u64> {
         let mut keys = Vec::<u64>::new();
-        for (key, _) in &self.tabs {
+        for key in self.tabs.keys() {
             keys.push(*key);
         }
         keys.sort();

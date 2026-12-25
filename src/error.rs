@@ -1,8 +1,6 @@
 use std::io;
 use std::path::PathBuf;
 use std::string::FromUtf8Error;
-use serde_json;
-use getrandom;
 use thiserror::Error;
 use zip::result::ZipError;
 

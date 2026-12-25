@@ -1,6 +1,7 @@
 debug/
 target/
 docs/
+.serena/
 
 credentials.json
 

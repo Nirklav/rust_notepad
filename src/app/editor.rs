@@ -212,14 +212,13 @@ impl NotepadApp {
                                         );
                                         password_text::clear_edit_undoer(&ctx, response.id);
 
-                                        if response.changed() {
-                                            if self
+                                        if response.changed()
+                                            && self
                                                 .unlock_error
                                                 .as_ref()
                                                 .is_some_and(|(err_key, _)| *err_key == key)
-                                            {
-                                                self.unlock_error = None;
-                                            }
+                                        {
+                                            self.unlock_error = None;
                                         }
 
                                         if editing_blocked && response.has_focus() {

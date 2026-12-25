@@ -136,7 +136,7 @@ impl GoogleDrive {
 fn random_oauth_value() -> Result<String, AppError> {
     let mut entropy = Zeroizing::new([0; 32]);
     getrandom::getrandom(&mut *entropy)?;
-    Ok(URL_SAFE_NO_PAD.encode(&*entropy))
+    Ok(URL_SAFE_NO_PAD.encode(entropy.as_slice()))
 }
 
 fn pkce_challenge(verifier: &str) -> String {
