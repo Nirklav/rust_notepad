@@ -169,9 +169,7 @@ impl Tab {
         if let Some(stamp) = self.save_to(&path)? {
             self.save_stamp = Some(stamp);
         }
-        self.content = TabContent::Closed {
-            password: crate::ui::password_text::PasswordText::new(),
-        };
+        self.content = TabContent::closed();
         Ok(())
     }
 
@@ -283,7 +281,7 @@ mod tests {
     }
 
     fn unlock(tab: &mut Tab, path: &Path, passphrase: &str) {
-        let TabContent::Closed { password } = &mut tab.content else {
+        let TabContent::Closed { password, .. } = &mut tab.content else {
             panic!("Expected a locked note");
         };
         *password = PasswordText::from_str(passphrase);
@@ -505,7 +503,7 @@ mod tests {
             id: 1,
             name: "note".to_string(),
             filename: "note.txt".to_string(),
-            content: TabContent::Closed { password: PasswordText::new() },
+            content: TabContent::closed(),
             save_stamp: None,
         };
 

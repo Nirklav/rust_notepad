@@ -4,10 +4,8 @@ use crate::state::app_state::AppState;
 use crate::state::config::Config;
 use crate::ui::theme::{self, Palette};
 
-#[derive(Default)]
 pub struct BackupWindow {
-    pub open: bool,
-    draft: Option<Config>,
+    draft: Config,
     validation_error: Option<&'static str>,
 }
 
@@ -16,6 +14,7 @@ pub enum BackupAction {
     MakeBackup(Config),
     RestoreBackup(Config),
     SaveConfig(Config),
+    Close,
 }
 
 fn validated_config(draft: &mut Config) -> Result<Config, &'static str> {
@@ -36,20 +35,15 @@ fn validated_config(draft: &mut Config) -> Result<Config, &'static str> {
 }
 
 impl BackupWindow {
-    pub fn open(&mut self, config: &Config) {
-        if !self.open {
-            self.draft = Some(config.clone());
-            self.validation_error = None;
+    pub fn new(config: &Config) -> Self {
+        Self {
+            draft: config.clone(),
+            validation_error: None,
         }
-        self.open = true;
     }
 
     pub fn show(&mut self, ctx: &egui::Context, state: &AppState) -> BackupAction {
-        if !self.open {
-            return BackupAction::None;
-        }
-
-        let draft = self.draft.get_or_insert_with(|| state.config.clone());
+        let draft = &mut self.draft;
         let mut validation_error = self.validation_error;
         let mut action = BackupAction::None;
         let mut canceled = false;
@@ -196,10 +190,8 @@ impl BackupWindow {
 
         self.validation_error = validation_error;
 
-        if modal_resp.should_close() || canceled || matches!(action, BackupAction::SaveConfig(_)) {
-            self.open = false;
-            self.draft = None;
-            self.validation_error = None;
+        if modal_resp.should_close() || canceled {
+            return BackupAction::Close;
         }
         action
     }

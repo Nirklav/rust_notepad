@@ -53,9 +53,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let app_state = AppState::load()?;
+    let width = if app_state.config.width.is_finite() {
+        app_state.config.width.max(520.0)
+    } else {
+        1000.0
+    };
+    let height = if app_state.config.height.is_finite() {
+        app_state.config.height.max(360.0)
+    } else {
+        660.0
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Notepad")
-        .with_inner_size([1000.0, 660.0])
+        .with_inner_size([width, height])
         .with_min_inner_size([520.0, 360.0]);
     if let Some(icon) = ui::theme::load_app_icon() {
         viewport = viewport.with_icon(icon);
@@ -77,7 +87,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
             ui::theme::apply_theme(&cc.egui_ctx, dark_mode);
             activation.attach(cc.egui_ctx.clone());
-            Ok(Box::new(NotepadApp::new(app_state, activation, dark_mode)))
+            Ok(Box::new(NotepadApp::new(app_state, activation)))
         }),
     )?;
 

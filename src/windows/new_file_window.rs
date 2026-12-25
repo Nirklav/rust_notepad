@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use eframe::egui;
 
 use crate::state::{self, app_state::AppState};
@@ -6,6 +8,8 @@ use crate::ui::{
     theme::{self, Palette},
 };
 
+static NEXT_OPEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum NewFileTab {
     #[default]
@@ -13,49 +17,48 @@ pub enum NewFileTab {
     Protected,
 }
 
-#[derive(Default)]
 pub struct NewFileWindow {
-    pub open: bool,
-    pub tab: NewFileTab,
+    tab: NewFileTab,
     open_seq: u64,
     focus_name: bool,
     focus_password: bool,
     focus_confirm: bool,
+    name: String,
+    password: PasswordText,
     confirm_password: PasswordText,
     error: Option<String>,
 }
 
 pub enum NewFileAction {
     None,
-    CreateClear,
-    CreateProtected,
+    Create {
+        name: String,
+        password: Option<String>,
+    },
+    Close,
 }
 
 impl NewFileWindow {
-    pub fn open(&mut self) {
-        self.open = true;
-        self.open_seq = self.open_seq.wrapping_add(1);
-        self.focus_name = true;
-        self.focus_password = false;
-        self.focus_confirm = false;
-        self.confirm_password.clear();
-        self.error = None;
+    pub fn new() -> Self {
+        Self {
+            tab: NewFileTab::Clear,
+            open_seq: NEXT_OPEN_SEQ.fetch_add(1, Ordering::Relaxed),
+            focus_name: true,
+            focus_password: false,
+            focus_confirm: false,
+            name: String::new(),
+            password: PasswordText::new(),
+            confirm_password: PasswordText::new(),
+            error: None,
+        }
     }
 
     pub fn set_error(&mut self, error: String) {
         self.error = Some(error);
     }
 
-    pub fn close(&mut self, state: &mut AppState) {
-        self.open = false;
-        self.confirm_password.clear();
-        self.error = None;
-        state.new_tab.name.clear();
-        state.new_tab.password.clear();
-    }
-
     fn validate(&self, state: &AppState) -> Result<(), String> {
-        let name = state.new_tab.name.trim();
+        let name = self.name.trim();
         if name.is_empty() {
             return Err("Enter a note name.".to_owned());
         }
@@ -67,21 +70,17 @@ impl NewFileWindow {
             return Err(format!("A note named \"{name}\" already exists."));
         }
         if self.tab == NewFileTab::Protected {
-            if state.new_tab.password.value().is_empty() {
+            if self.password.value().is_empty() {
                 return Err("Enter a password.".to_owned());
             }
-            if state.new_tab.password.value() != self.confirm_password.value() {
+            if self.password.value() != self.confirm_password.value() {
                 return Err("Passwords do not match.".to_owned());
             }
         }
         Ok(())
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, state: &mut AppState) -> NewFileAction {
-        if !self.open {
-            return NewFileAction::None;
-        }
-
+    pub fn show(&mut self, ctx: &egui::Context, state: &AppState) -> NewFileAction {
         let mut action = NewFileAction::None;
         let mut canceled = false;
         let disabled = state.editing_blocked || state.tabs.disk_busy();
@@ -101,6 +100,7 @@ impl NewFileWindow {
                 if self.tab != prev_tab {
                     self.error = None;
                     if self.tab == NewFileTab::Clear {
+                        self.password.clear();
                         self.confirm_password.clear();
                     }
                 }
@@ -115,7 +115,7 @@ impl NewFileWindow {
                 .show(ui, |ui| {
                     ui.label("Name:");
                     let name_resp = ui.add(
-                        egui::TextEdit::singleline(&mut state.new_tab.name)
+                        egui::TextEdit::singleline(&mut self.name)
                             .id_salt(("new_file_name", seq))
                             .hint_text("My note")
                             .desired_width(250.0),
@@ -138,7 +138,7 @@ impl NewFileWindow {
                     if self.tab == NewFileTab::Protected {
                         ui.label("Password:");
                         let pass_resp = ui.add(
-                            egui::TextEdit::singleline(&mut state.new_tab.password)
+                            egui::TextEdit::singleline(&mut self.password)
                                 .id_salt(("new_file_password", seq))
                                 .password(true)
                                 .hint_text("Enter password")
@@ -208,11 +208,12 @@ impl NewFileWindow {
                     if !disabled && (create_clicked || submitted) {
                         match self.validate(state) {
                             Ok(()) => {
-                                state.new_tab.name = state.new_tab.name.trim().to_owned();
-                                action = match self.tab {
-                                    NewFileTab::Clear => NewFileAction::CreateClear,
-                                    NewFileTab::Protected => NewFileAction::CreateProtected,
+                                let name = self.name.trim().to_owned();
+                                let password = match self.tab {
+                                    NewFileTab::Clear => None,
+                                    NewFileTab::Protected => Some(self.password.value().to_owned()),
                                 };
+                                action = NewFileAction::Create { name, password };
                             }
                             Err(err) => self.error = Some(err),
                         }
@@ -222,7 +223,7 @@ impl NewFileWindow {
         });
 
         if modal_resp.should_close() || canceled {
-            self.close(state);
+            return NewFileAction::Close;
         }
 
         action

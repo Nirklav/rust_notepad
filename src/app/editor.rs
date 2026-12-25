@@ -5,8 +5,17 @@ use crate::ui::{
     password_text,
     theme::{self, Palette},
 };
+use crate::windows::new_file_window::NewFileWindow;
 
-use super::NotepadApp;
+use super::{ModalWindow, NotepadApp};
+
+fn last_focused_closed_tab_id() -> egui::Id {
+    egui::Id::unique("last_focused_closed_tab")
+}
+
+pub(super) fn clear_last_focused_closed_tab(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove::<u64>(last_focused_closed_tab_id()));
+}
 
 impl NotepadApp {
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) {
@@ -15,8 +24,8 @@ impl NotepadApp {
         let active_tab = self.active_tab;
         let can_autofocus_password = !editing_blocked && !self.has_modal();
         let palette = Palette::for_visuals(ui.visuals());
-        let font_size = self.font_size;
-        let word_wrap = self.word_wrap;
+        let font_size = self.state.config.font_size;
+        let word_wrap = self.state.config.word_wrap;
         let ctx = ui.ctx().clone();
         let mut open_new_file = false;
 
@@ -64,15 +73,10 @@ impl NotepadApp {
 
                     match &mut tab.content {
                         TabContent::Clear { text } | TabContent::Opened { text, .. } => {
-                            if self.last_focused_closed_tab == Some(key) {
-                                self.last_focused_closed_tab = None;
-                            }
-                            if self
-                                .unlock_error
-                                .as_ref()
-                                .is_some_and(|(err_key, _)| *err_key == key)
+                            if ctx.data(|d| d.get_temp::<u64>(last_focused_closed_tab_id()))
+                                == Some(key)
                             {
-                                self.unlock_error = None;
+                                clear_last_focused_closed_tab(&ctx);
                             }
 
                             egui::Frame::NONE
@@ -162,14 +166,10 @@ impl NotepadApp {
                                         });
                                 });
                         }
-                        TabContent::Closed { password } => {
+                        TabContent::Closed { password, error } => {
                             let available_rect = ui.available_rect_before_wrap();
                             let card_width = 340.0_f32.min(available_rect.width() - 32.0);
-                            let has_error = self
-                                .unlock_error
-                                .as_ref()
-                                .is_some_and(|(err_key, _)| *err_key == key);
-                            let card_height = if has_error { 210.0 } else { 184.0 };
+                            let card_height = if error.is_some() { 210.0 } else { 184.0 };
                             let center_rect = egui::Rect::from_center_size(
                                 available_rect.center(),
                                 egui::vec2(card_width, card_height),
@@ -212,33 +212,31 @@ impl NotepadApp {
                                         );
                                         password_text::clear_edit_undoer(&ctx, response.id);
 
-                                        if response.changed()
-                                            && self
-                                                .unlock_error
-                                                .as_ref()
-                                                .is_some_and(|(err_key, _)| *err_key == key)
-                                        {
-                                            self.unlock_error = None;
+                                        if response.changed() {
+                                            *error = None;
                                         }
 
+                                        let last_focused = ctx.data(|d| {
+                                            d.get_temp::<u64>(last_focused_closed_tab_id())
+                                        });
                                         if editing_blocked && response.has_focus() {
                                             ui.memory_mut(|m| m.surrender_focus(response.id));
                                         } else if can_autofocus_password
-                                            && self.last_focused_closed_tab != Some(key)
+                                            && last_focused != Some(key)
                                         {
                                             response.request_focus();
-                                            self.last_focused_closed_tab = Some(key);
+                                            ctx.data_mut(|d| {
+                                                d.insert_temp(last_focused_closed_tab_id(), key)
+                                            });
                                         }
 
-                                        if let Some((err_key, err_msg)) = &self.unlock_error {
-                                            if *err_key == key {
-                                                ui.add_space(6.0);
-                                                ui.label(
-                                                    egui::RichText::new(err_msg)
-                                                        .small()
-                                                        .color(palette.danger),
-                                                );
-                                            }
+                                        if let Some(err_msg) = error.as_deref() {
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new(err_msg)
+                                                    .small()
+                                                    .color(palette.danger),
+                                            );
                                         }
 
                                         ui.add_space(12.0);
@@ -267,7 +265,7 @@ impl NotepadApp {
             });
 
         if open_new_file {
-            self.new_file_window.open();
+            self.modal = Some(ModalWindow::NewFile(NewFileWindow::new()));
         }
     }
 }

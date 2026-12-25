@@ -2,12 +2,12 @@ use std::collections::VecDeque;
 
 use eframe::egui;
 
+use crate::state::config::Config;
 use crate::ui::theme;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmKind {
     RemoveTab(u64),
-    RestoreBackup,
+    RestoreBackup(Config),
     Exit { save_failed: bool },
 }
 
@@ -37,7 +37,6 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut Option<ConfirmDialog>) -> 
 
     let mut confirmed = false;
     let mut canceled = false;
-    let kind = current.kind;
     let title = current.title;
     let message = current.message.clone();
     let action_label = current.action_label;
@@ -83,11 +82,9 @@ pub fn show_confirm(ctx: &egui::Context, dialog: &mut Option<ConfirmDialog>) -> 
     }
 
     if confirmed {
-        *dialog = None;
-        ConfirmResponse::Confirmed(kind)
+        ConfirmResponse::Confirmed(dialog.take().unwrap().kind)
     } else if canceled {
-        *dialog = None;
-        ConfirmResponse::Canceled(kind)
+        ConfirmResponse::Canceled(dialog.take().unwrap().kind)
     } else {
         ConfirmResponse::Pending
     }

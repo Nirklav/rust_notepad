@@ -4,8 +4,9 @@ use eframe::egui;
 
 use crate::state::tab_content::TabContent;
 use crate::ui::theme::{self, Palette};
+use crate::windows::{backup_window::BackupWindow, new_file_window::NewFileWindow};
 
-use super::{DEFAULT_FONT_SIZE, Exit, NotepadApp};
+use super::{DEFAULT_FONT_SIZE, Exit, ModalWindow, NotepadApp};
 
 impl NotepadApp {
     pub(super) fn show_menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -29,13 +30,13 @@ impl NotepadApp {
                             )
                             .clicked()
                         {
-                            self.new_file_window.open();
+                            self.modal = Some(ModalWindow::NewFile(NewFileWindow::new()));
                             ui.close();
                         }
 
                         if ui
                             .add_enabled(
-                                self.exit.is_none(),
+                                self.worker.exit.is_none(),
                                 egui::Button::new("Save all").shortcut_text("Ctrl+S"),
                             )
                             .clicked()
@@ -46,12 +47,13 @@ impl NotepadApp {
 
                         if ui
                             .add_enabled(
-                                self.exit != Some(Exit::Approved),
+                                self.worker.exit != Some(Exit::Approved),
                                 egui::Button::new("Backups…"),
                             )
                             .clicked()
                         {
-                            self.backup_window.open(&self.state.config);
+                            self.modal =
+                                Some(ModalWindow::Backup(BackupWindow::new(&self.state.config)));
                             ui.close();
                         }
 
@@ -64,12 +66,12 @@ impl NotepadApp {
                     });
 
                     ui.menu_button("View", |ui| {
-                        let mut word_wrap = self.word_wrap;
+                        let mut word_wrap = self.state.config.word_wrap;
                         if ui.checkbox(&mut word_wrap, "Word wrap").clicked() {
                             self.set_word_wrap(word_wrap);
                             ui.close();
                         }
-                        let mut dark_mode = self.dark_mode;
+                        let mut dark_mode = ui.visuals().dark_mode;
                         if ui.checkbox(&mut dark_mode, "Dark mode").clicked() {
                             self.set_dark_mode(&ctx, dark_mode);
                             ui.close();
@@ -79,14 +81,14 @@ impl NotepadApp {
                             .add(egui::Button::new("Zoom in").shortcut_text("Ctrl++"))
                             .clicked()
                         {
-                            self.set_font_size(self.font_size + 1.0);
+                            self.set_font_size(self.state.config.font_size + 1.0);
                             ui.close();
                         }
                         if ui
                             .add(egui::Button::new("Zoom out").shortcut_text("Ctrl+-"))
                             .clicked()
                         {
-                            self.set_font_size(self.font_size - 1.0);
+                            self.set_font_size(self.state.config.font_size - 1.0);
                             ui.close();
                         }
                         if ui
@@ -100,12 +102,12 @@ impl NotepadApp {
 
                     if ui
                         .add_enabled(
-                            self.exit != Some(Exit::Approved),
+                            self.worker.exit != Some(Exit::Approved),
                             egui::Button::new("About").frame(false),
                         )
                         .clicked()
                     {
-                        self.about_open = true;
+                        self.modal = Some(ModalWindow::About);
                     }
                 });
             });
@@ -331,7 +333,7 @@ impl NotepadApp {
             self.request_remove_tab(key);
         }
         if open_new_file {
-            self.new_file_window.open();
+            self.modal = Some(ModalWindow::NewFile(NewFileWindow::new()));
         }
     }
 
@@ -405,7 +407,11 @@ impl NotepadApp {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut toggle_wrap = false;
-                        let wrap_label = if self.word_wrap { "Wrap: On" } else { "Wrap: Off" };
+                        let wrap_label = if self.state.config.word_wrap {
+                            "Wrap: On"
+                        } else {
+                            "Wrap: Off"
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
@@ -420,7 +426,7 @@ impl NotepadApp {
                             toggle_wrap = true;
                         }
                         if toggle_wrap {
-                            self.set_word_wrap(!self.word_wrap);
+                            self.set_word_wrap(!self.state.config.word_wrap);
                         }
 
                         if let Some((_, kind_label, can_lock, counts)) = active_meta {

@@ -35,7 +35,10 @@ enum StoredNote {
 pub enum TabContent {
     Clear { text: String },
     Opened { text: String, password: String },
-    Closed { password: PasswordText },
+    Closed {
+        password: PasswordText,
+        error: Option<String>,
+    },
 }
 
 impl fmt::Debug for TabContent {
@@ -62,6 +65,13 @@ impl Drop for TabContent {
 }
 
 impl TabContent {
+    pub fn closed() -> Self {
+        Self::Closed {
+            password: PasswordText::new(),
+            error: None,
+        }
+    }
+
     pub fn new(password: Option<String>) -> Result<Self, AppError> {
         Ok(match password {
             None => TabContent::Clear {
@@ -84,9 +94,7 @@ impl TabContent {
             }
             // Keep damaged encrypted notes locked so unlock can report the error in the UI.
             StoredNote::Legacy(_) | StoredNote::MalformedLegacy | StoredNote::Authenticated => {
-                TabContent::Closed {
-                    password: PasswordText::new(),
-                }
+                TabContent::closed()
             }
         })
     }
@@ -150,7 +158,7 @@ impl TabContent {
         &self,
         file: &mut (impl Read + Seek),
     ) -> Result<(Self, Option<EnvelopeFingerprint>), AppError> {
-        let TabContent::Closed { password } = self else {
+        let TabContent::Closed { password, .. } = self else {
             return Err(AppError::internal("File is not closed"));
         };
         let password = password.value();
@@ -287,7 +295,10 @@ mod tests {
     fn unlock(bytes: &[u8], password: &str) -> Result<TabContent, AppError> {
         let mut input = Cursor::new(bytes);
         let mut note = TabContent::read(&mut input)?;
-        let TabContent::Closed { password: entry } = &mut note else {
+        let TabContent::Closed {
+            password: entry, ..
+        } = &mut note
+        else {
             panic!("Expected a locked note");
         };
         *entry = PasswordText::from_str(password);
@@ -340,7 +351,7 @@ mod tests {
                 max_read: usize::MAX,
             };
             let mut note = TabContent::read(&mut input).unwrap();
-            let TabContent::Closed { password } = &mut note else {
+            let TabContent::Closed { password, .. } = &mut note else {
                 panic!("Expected a locked note");
             };
             assert!(input.bytes_read <= scan_limit);
@@ -485,6 +496,7 @@ mod tests {
             (
                 TabContent::Closed {
                     password: PasswordText::from_str("sample passphrase"),
+                    error: None,
                 },
                 "Closed { .. }",
             ),
@@ -509,6 +521,7 @@ mod tests {
         };
         let locked = TabContent::Closed {
             password: PasswordText::from_str(password),
+            error: None,
         };
         let (note, _) = locked.open(&mut input).unwrap();
         assert_eq!(

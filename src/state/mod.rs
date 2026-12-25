@@ -6,7 +6,6 @@ use crate::exe_directory;
 pub mod app_state;
 pub mod tabs;
 pub mod tab;
-pub mod new_tab;
 pub mod tab_content;
 pub mod config;
 mod file_permissions;

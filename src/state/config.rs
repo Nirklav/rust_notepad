@@ -12,6 +12,14 @@ fn default_font_size() -> f32 {
     14.0
 }
 
+fn default_width() -> f32 {
+    1000.0
+}
+
+fn default_height() -> f32 {
+    660.0
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Config {
     pub auto_backup: bool,
@@ -23,6 +31,10 @@ pub struct Config {
     pub word_wrap: bool,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    #[serde(default = "default_width")]
+    pub width: f32,
+    #[serde(default = "default_height")]
+    pub height: f32
 }
 
 impl Config {
@@ -39,6 +51,8 @@ impl Config {
                 dark_mode: None,
                 word_wrap: default_word_wrap(),
                 font_size: default_font_size(),
+                width: default_width(),
+                height: default_height()
             };
             empty.save_to(&config_path)?;
             Ok(empty)
@@ -107,6 +121,8 @@ mod tests {
             dark_mode: None,
             word_wrap: true,
             font_size: 14.0,
+            width: 1000.0,
+            height: 660.0
         };
 
         first.save_to(&path).unwrap();
@@ -121,6 +137,8 @@ mod tests {
             dark_mode: Some(true),
             word_wrap: false,
             font_size: 16.0,
+            width: 1000.0,
+            height: 660.0
         };
         second.save_to(&path).unwrap();
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
@@ -150,6 +168,8 @@ mod tests {
                 dark_mode: None,
                 word_wrap: true,
                 font_size: 14.0,
+                width: 1000.0,
+                height: 660.0   
             }
         );
     }

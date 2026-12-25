@@ -1,15 +1,40 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use eframe::egui;
 
 use crate::backups::{Backup, BackupArchive, PreparedRestore};
 use crate::error::AppError;
-use crate::state::{self, config::Config, tab::Tab, tabs::SavedNotes};
+use crate::state::{self, config::Config, tab::Tab, tab_content::TabContent, tabs::{SavedNotes, Tabs}};
 use crate::windows::dialogs::{ConfirmDialog, ConfirmKind};
 
-use super::NotepadApp;
+use super::{editor, NotepadApp};
+
+pub(super) struct Worker {
+    tx: mpsc::Sender<Outcome>,
+    rx: mpsc::Receiver<Outcome>,
+    pub(super) exit: Option<Exit>,
+    queued_save: bool,
+    snapshot: Option<Tabs>,
+}
+
+impl Worker {
+    pub(super) fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            exit: None,
+            queued_save: false,
+            snapshot: None,
+        }
+    }
+
+    pub(super) fn try_recv(&self) -> Result<Outcome, mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
 
 pub(super) enum Outcome {
     Saved(SavedNotes, Option<(Config, Result<BackupArchive, AppError>)>),
@@ -47,7 +72,7 @@ impl NotepadApp {
     ) {
         self.state.operation_status = message;
         self.state.tabs.set_disk_busy(disk_busy);
-        let tx = self.worker_tx.clone();
+        let tx = self.worker.tx.clone();
         let wake_ctx = ctx.clone();
         let failed = Arc::new(failed);
         let worker_failed = Arc::clone(&failed);
@@ -75,10 +100,11 @@ impl NotepadApp {
     pub(super) fn start_save_with_config(&mut self, ctx: &egui::Context, config: Option<Config>) {
         let tabs = self.state.tabs.clone();
         let backup = config.is_some();
-        self.snapshot = backup.then(|| tabs.clone());
+
+        self.worker.snapshot = backup.then(|| tabs.clone());
         let message = if backup {
             "Saving notes and preparing backup…"
-        } else {
+        } else {    
             "Saving notes…"
         };
         self.spawn(
@@ -99,7 +125,7 @@ impl NotepadApp {
     }
 
     pub(super) fn start_restore(&mut self, ctx: &egui::Context, config: Config) {
-        self.snapshot = Some(self.state.tabs.clone());
+        self.worker.snapshot = Some(self.state.tabs.clone());
         self.spawn(
             ctx,
             "Downloading backup from Google Drive…",
@@ -119,7 +145,7 @@ impl NotepadApp {
         if !self.state.operation_status.is_empty()
             || self.state.editing_blocked
             || self.state.tabs.disk_busy()
-            || self.exit.is_some()
+            || self.worker.exit.is_some()
         {
             return;
         }
@@ -143,7 +169,7 @@ impl NotepadApp {
         if !self.state.operation_status.is_empty()
             || self.state.editing_blocked
             || self.state.tabs.disk_busy()
-            || self.exit.is_some()
+            || self.worker.exit.is_some()
         {
             return;
         }
@@ -164,55 +190,56 @@ impl NotepadApp {
     }
 
     pub(super) fn request_save(&mut self, ctx: &egui::Context) {
-        if self.exit.is_none() {
+        if self.worker.exit.is_none() {
             if self.state.operation_status.is_empty() {
                 self.start_save(ctx, self.state.config.auto_backup);
             } else {
-                self.queued_save = true;
+                self.worker.queued_save = true;
                 self.state.operation_status = "Operation in progress. Save queued…";
             }
         }
     }
 
     pub(super) fn request_exit(&mut self, ctx: &egui::Context, backup: bool) {
-        if self.exit.is_some() {
+        if self.worker.exit.is_some() {
             return;
         }
+
         if self.state.operation_status.is_empty() {
             self.save_for_exit(ctx, backup);
         } else {
-            self.exit = Some(Exit::Waiting);
+            self.worker.exit = Some(Exit::Waiting);
             self.state.operation_status = "Finishing the current operation before exit…";
         }
     }
 
     pub(super) fn save_for_exit(&mut self, ctx: &egui::Context, backup: bool) {
-        self.exit = Some(Exit::Saving);
-        self.queued_save = false;
+        self.worker.exit = Some(Exit::Saving);
+        self.worker.queued_save = false;
         self.state.editing_blocked = true;
         self.start_save(ctx, backup);
     }
 
     pub(super) fn approve_exit(&mut self, ctx: &egui::Context) {
-        self.exit = Some(Exit::Approved);
+        self.worker.exit = Some(Exit::Approved);
         self.state.editing_blocked = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn fail(&mut self, message: String, saving: bool) {
-        if self.exit.take().is_none() {
+        if self.worker.exit.take().is_none() {
             self.show_error(message);
             return;
         }
 
-        self.queued_save = false;
+        self.worker.queued_save = false;
         self.state.editing_blocked = true;
         let action_label = if saving {
             "Exit without saving"
         } else {
             "Save locally and exit"
         };
-        self.exit = Some(Exit::Confirming {
+        self.worker.exit = Some(Exit::Confirming {
             save_failed: saving,
         });
         self.confirm_dialog = Some(ConfirmDialog {
@@ -272,6 +299,7 @@ impl NotepadApp {
             Outcome::Uploaded(Ok(()), config) => {
                 self.set_notice("Backup uploaded to Google Drive");
                 backup_current = self
+                    .worker
                     .snapshot
                     .as_ref()
                     .is_some_and(|tabs| self.state.tabs.same_notes(tabs))
@@ -279,8 +307,9 @@ impl NotepadApp {
                     && config.backup_file == self.state.config.backup_file;
             }
             Outcome::Staged(Ok(restore)) => {
-                if self.exit.is_none()
+                if self.worker.exit.is_none()
                     && self
+                        .worker
                         .snapshot
                         .as_ref()
                         .is_some_and(|tabs| self.state.tabs.same_notes(tabs))
@@ -306,7 +335,7 @@ impl NotepadApp {
                         Outcome::save_failed,
                     );
                 } else {
-                    if self.exit.is_none() {
+                    if self.worker.exit.is_none() {
                         self.show_info(
                             "Notes changed during the download. Restore was canceled. Try restoring again when you are ready to replace those notes.",
                         );
@@ -324,7 +353,7 @@ impl NotepadApp {
                 }
                 return;
             }
-            Outcome::Staged(Err(error)) if self.exit.is_none() => {
+            Outcome::Staged(Err(error)) if self.worker.exit.is_none() => {
                 self.show_error(format!(
                     "Could not download or prepare the backup. {error}"
                 ));
@@ -340,9 +369,9 @@ impl NotepadApp {
                         self.set_notice("Backup restored");
                     }
                     Err(error) => {
-                        self.exit = None;
+                        self.worker.exit = None;
                         let save_status = if matches!(error, AppError::RestoreRollbackFailed { .. })
-                            && std::mem::take(&mut self.queued_save)
+                            && std::mem::take(&mut self.worker.queued_save)
                         {
                             " The queued save was canceled."
                         } else {
@@ -358,39 +387,44 @@ impl NotepadApp {
                 if let Some(tab) = self.state.tabs.try_get_mut(key) {
                     tab.update(&unlocked_tab);
                 }
-                self.unlock_error = None;
-                self.last_focused_closed_tab = None;
+                editor::clear_last_focused_closed_tab(ctx);
             }
             Outcome::Unlocked(key, Err(error)) => {
-                if self.exit.is_none() {
-                    self.unlock_error = Some((key, error.to_string()));
-                    self.last_focused_closed_tab = None;
+                if self.worker.exit.is_none() {
+                    if let Some(tab) = self.state.tabs.try_get_mut(key) {
+                        if let TabContent::Closed {
+                            error: tab_error, ..
+                        } = &mut tab.content
+                        {
+                            *tab_error = Some(error.to_string());
+                        }
+                    }
+                    editor::clear_last_focused_closed_tab(ctx);
                 }
             }
             Outcome::Locked(key, Ok(locked_tab)) => {
                 if let Some(tab) = self.state.tabs.try_get_mut(key) {
                     tab.update(&locked_tab);
                 }
-                self.last_focused_closed_tab = None;
-                self.unlock_error = None;
+                editor::clear_last_focused_closed_tab(ctx);
                 self.set_notice("Note locked");
             }
             Outcome::Locked(_, Err(error)) => {
-                if self.exit.is_none() {
+                if self.worker.exit.is_none() {
                     self.show_error(format!("Could not lock note: {error}"));
                 }
             }
         }
 
-        self.snapshot = None;
-        match self.exit {
+        self.worker.snapshot = None;
+        match self.worker.exit {
             Some(Exit::Saving) => self.approve_exit(ctx),
             Some(Exit::Waiting) if backup_current => self.approve_exit(ctx),
             Some(Exit::Waiting) => self.save_for_exit(ctx, self.state.config.auto_backup),
             Some(Exit::Confirming { .. } | Exit::Approved) => (),
             None => {
                 self.state.editing_blocked = false;
-                if std::mem::take(&mut self.queued_save) {
+                if std::mem::take(&mut self.worker.queued_save) {
                     self.start_save(ctx, self.state.config.auto_backup);
                 }
             }
