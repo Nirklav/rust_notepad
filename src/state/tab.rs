@@ -75,24 +75,59 @@ impl PartialEq for Tab {
 
 impl Tab {
     pub fn new(id: u64, name: String, password: Option<String>) -> Result<Self, AppError> {
+        let dir = state::docs_path()?;
+        Self::new_in(id, name, password, &dir)
+    }
+
+    pub(super) fn new_in(
+        id: u64,
+        name: String,
+        password: Option<String>,
+        dir: &Path,
+    ) -> Result<Self, AppError> {
+        if password.as_deref().is_some_and(str::is_empty) {
+            return Err(AppError::InvalidPassword);
+        }
         let filename = format!("{name}.txt");
         if !state::is_note_filename(&filename) {
             return Err(AppError::internal("Invalid note filename"));
         }
-        let path = state::docs_path()?.join(&filename);
-        match File::options().write(true).create_new(true).open(path) {
-            Ok(_) => (),
+        let content = TabContent::new(password)?;
+        let path = dir.join(&filename);
+        let mut file = match File::options().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(AppError::FileAlreadyExist);
             }
             Err(error) => return Err(error.into()),
-        }
+        };
+
+        let save_stamp = if matches!(content, TabContent::Opened { .. }) {
+            let written = content.save(&mut file).and_then(|envelope| {
+                file.sync_all()?;
+                Ok(envelope)
+            });
+            drop(file);
+            match written {
+                Ok(envelope) => content
+                    .protected_text_fingerprint()
+                    .zip(envelope)
+                    .map(|(text, envelope)| SaveStamp { text, envelope }),
+                Err(error) => {
+                    let _ = fs::remove_file(&path);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Tab {
             id,
             name,
             filename,
-            content: TabContent::new(password)?,
-            save_stamp: None,
+            content,
+            save_stamp,
         })
     }
 
@@ -485,6 +520,36 @@ mod tests {
         };
 
         tab.save_to(&path).unwrap();
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn new_protected_tab_writes_envelope_immediately_and_sets_save_stamp() {
+        let dir = TestDir::new();
+        let tab = Tab::new_in(1, "secret_note".to_string(), Some("secret".to_string()), &dir.0)
+            .unwrap();
+        let path = dir.0.join("secret_note.txt");
+
+        let written = fs::read(&path).unwrap();
+        assert!(written.starts_with(&encrypted_note::MARKER));
+        assert!(tab.save_stamp.is_some());
+
+        // Subsequent save_to skips rewriting because save_stamp matches the on-disk envelope.
+        assert!(tab.save_to(&path).unwrap().is_none());
+        assert_eq!(fs::read(&path).unwrap(), written);
+
+        // Reloading produces a Closed tab that unlocks with the original password.
+        let mut reloaded = Tab::load(1, &path).unwrap();
+        assert!(matches!(reloaded.content, TabContent::Closed { .. }));
+        unlock(&mut reloaded, &path, "secret");
+        assert_eq!(reloaded, tab);
+    }
+
+    #[test]
+    fn new_protected_tab_rejects_empty_password_without_creating_file() {
+        let dir = TestDir::new();
+        let result = Tab::new_in(1, "empty_pw".to_string(), Some(String::new()), &dir.0);
+        assert!(matches!(result, Err(AppError::InvalidPassword)));
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
     }
 }

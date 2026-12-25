@@ -66,10 +66,13 @@ impl NewFileWindow {
         if state.tabs.has_name(name) {
             return Err(format!("A note named \"{name}\" already exists."));
         }
-        if self.tab == NewFileTab::Protected
-            && state.new_tab.password.value() != self.confirm_password.value()
-        {
-            return Err("Passwords do not match.".to_owned());
+        if self.tab == NewFileTab::Protected {
+            if state.new_tab.password.value().is_empty() {
+                return Err("Enter a password.".to_owned());
+            }
+            if state.new_tab.password.value() != self.confirm_password.value() {
+                return Err("Passwords do not match.".to_owned());
+            }
         }
         Ok(())
     }
