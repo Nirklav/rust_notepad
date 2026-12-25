@@ -4,11 +4,25 @@ use serde::{Serialize, Deserialize};
 use uuid::Uuid;
 use crate::{AppError, exe_directory};
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+fn default_word_wrap() -> bool {
+    true
+}
+
+fn default_font_size() -> f32 {
+    14.0
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Config {
     pub auto_backup: bool,
     pub backup_folder: String,
     pub backup_file: String,
+    #[serde(default)]
+    pub dark_mode: Option<bool>,
+    #[serde(default = "default_word_wrap")]
+    pub word_wrap: bool,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
 }
 
 impl Config {
@@ -21,7 +35,10 @@ impl Config {
             let empty = Config {
                 auto_backup: false,
                 backup_folder: "Backups".to_string(),
-                backup_file: "notepad_backup.zip".to_string()
+                backup_file: "notepad_backup.zip".to_string(),
+                dark_mode: None,
+                word_wrap: default_word_wrap(),
+                font_size: default_font_size(),
             };
             empty.save_to(&config_path)?;
             Ok(empty)
@@ -87,6 +104,9 @@ mod tests {
             auto_backup: false,
             backup_folder: "Backups".to_string(),
             backup_file: "notepad_backup.zip".to_string(),
+            dark_mode: None,
+            word_wrap: true,
+            font_size: 14.0,
         };
 
         first.save_to(&path).unwrap();
@@ -98,6 +118,9 @@ mod tests {
             auto_backup: true,
             backup_folder: "MyBackups".to_string(),
             backup_file: "notes.zip".to_string(),
+            dark_mode: Some(true),
+            word_wrap: false,
+            font_size: 16.0,
         };
         second.save_to(&path).unwrap();
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
@@ -108,5 +131,26 @@ mod tests {
         fs::create_dir(&dir_target).unwrap();
         assert!(second.save_to(&dir_target).is_err());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn deserializes_legacy_config_with_default_ui_preferences() {
+        let legacy_json = r#"{
+            "auto_backup": true,
+            "backup_folder": "Backups",
+            "backup_file": "notepad_backup.zip"
+        }"#;
+        let config: Config = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            config,
+            Config {
+                auto_backup: true,
+                backup_folder: "Backups".to_string(),
+                backup_file: "notepad_backup.zip".to_string(),
+                dark_mode: None,
+                word_wrap: true,
+                font_size: 14.0,
+            }
+        );
     }
 }

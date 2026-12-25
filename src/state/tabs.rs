@@ -77,10 +77,20 @@ impl Tabs {
         keys
     }
 
+    pub fn try_get(&self, key: u64) -> Option<&Tab> {
+        self.tabs.get(&key)
+    }
+
+    pub fn try_get_mut(&mut self, key: u64) -> Option<&mut Tab> {
+        self.tabs.get_mut(&key)
+    }
+
+    #[cfg(test)]
     pub fn get(&self, key: u64) -> &Tab {
         self.tabs.get(&key).expect("Index error")
     }
 
+    #[cfg(test)]
     pub fn get_mut(&mut self, key: u64) -> &mut Tab {
         self.tabs.get_mut(&key).expect("Index error")
     }

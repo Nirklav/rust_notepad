@@ -85,6 +85,12 @@ pub struct NotepadApp {
 impl NotepadApp {
     pub fn new(state: AppState, activation: WindowActivation, dark_mode: bool) -> Self {
         let active_tab = state.tabs.keys().into_iter().next();
+        let word_wrap = state.config.word_wrap;
+        let font_size = if state.config.font_size.is_finite() {
+            state.config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+        } else {
+            DEFAULT_FONT_SIZE
+        };
         let (worker_tx, worker_rx) = mpsc::channel();
         Self {
             state,
@@ -101,13 +107,35 @@ impl NotepadApp {
             status_notice: None,
             dark_mode,
             titlebar_synced: false,
-            word_wrap: true,
-            font_size: DEFAULT_FONT_SIZE,
+            word_wrap,
+            font_size,
             new_file_window: NewFileWindow::default(),
             backup_window: BackupWindow::default(),
             about_open: false,
             confirm_dialog: None,
             info_messages: VecDeque::new(),
+        }
+    }
+
+    fn set_dark_mode(&mut self, ctx: &egui::Context, dark_mode: bool) {
+        self.dark_mode = dark_mode;
+        theme::apply_theme(ctx, dark_mode);
+        self.state.config.dark_mode = Some(dark_mode);
+        let _ = self.state.config.save();
+    }
+
+    fn set_word_wrap(&mut self, word_wrap: bool) {
+        self.word_wrap = word_wrap;
+        self.state.config.word_wrap = word_wrap;
+        let _ = self.state.config.save();
+    }
+
+    fn set_font_size(&mut self, font_size: f32) {
+        let clamped = font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+        if (self.font_size - clamped).abs() > f32::EPSILON {
+            self.font_size = clamped;
+            self.state.config.font_size = clamped;
+            let _ = self.state.config.save();
         }
     }
 
@@ -249,7 +277,9 @@ impl NotepadApp {
         {
             return;
         }
-        let mut tab = self.state.tabs.get(key).clone();
+        let Some(mut tab) = self.state.tabs.try_get(key).cloned() else {
+            return;
+        };
         self.state.editing_blocked = true;
         self.spawn(
             ctx,
@@ -455,8 +485,8 @@ impl NotepadApp {
                 }
             }
             Outcome::Unlocked(key, Ok(unlocked_tab)) => {
-                if self.state.tabs.keys().contains(&key) {
-                    self.state.tabs.get_mut(key).update(&unlocked_tab);
+                if let Some(tab) = self.state.tabs.try_get_mut(key) {
+                    tab.update(&unlocked_tab);
                 }
                 self.unlock_error = None;
                 self.last_focused_closed_tab = None;
@@ -468,8 +498,8 @@ impl NotepadApp {
                 }
             }
             Outcome::Locked(key, Ok(locked_tab)) => {
-                if self.state.tabs.keys().contains(&key) {
-                    self.state.tabs.get_mut(key).update(&locked_tab);
+                if let Some(tab) = self.state.tabs.try_get_mut(key) {
+                    tab.update(&locked_tab);
                 }
                 self.last_focused_closed_tab = None;
                 self.unlock_error = None;
@@ -505,7 +535,10 @@ impl NotepadApp {
     }
 
     fn request_remove_tab(&mut self, key: u64) {
-        let tab_name = self.state.tabs.get(key).name.clone();
+        let Some(tab) = self.state.tabs.try_get(key) else {
+            return;
+        };
+        let tab_name = tab.name.clone();
         self.confirm_dialog = Some(ConfirmDialog {
             title: "Delete note",
             message: format!("Delete \"{tab_name}\"? This removes the note file."),
@@ -523,7 +556,9 @@ impl NotepadApp {
         {
             return;
         }
-        let mut tab = self.state.tabs.get(key).clone();
+        let Some(mut tab) = self.state.tabs.try_get(key).cloned() else {
+            return;
+        };
         self.state.editing_blocked = true;
         self.spawn(
             ctx,
@@ -593,11 +628,14 @@ impl NotepadApp {
                     });
 
                     ui.menu_button("View", |ui| {
-                        if ui.checkbox(&mut self.word_wrap, "Word wrap").clicked() {
+                        let mut word_wrap = self.word_wrap;
+                        if ui.checkbox(&mut word_wrap, "Word wrap").clicked() {
+                            self.set_word_wrap(word_wrap);
                             ui.close();
                         }
-                        if ui.checkbox(&mut self.dark_mode, "Dark mode").clicked() {
-                            theme::apply_theme(&ctx, self.dark_mode);
+                        let mut dark_mode = self.dark_mode;
+                        if ui.checkbox(&mut dark_mode, "Dark mode").clicked() {
+                            self.set_dark_mode(&ctx, dark_mode);
                             ui.close();
                         }
                         ui.separator();
@@ -605,21 +643,21 @@ impl NotepadApp {
                             .add(egui::Button::new("Zoom in").shortcut_text("Ctrl++"))
                             .clicked()
                         {
-                            self.font_size = (self.font_size + 1.0).min(MAX_FONT_SIZE);
+                            self.set_font_size(self.font_size + 1.0);
                             ui.close();
                         }
                         if ui
                             .add(egui::Button::new("Zoom out").shortcut_text("Ctrl+-"))
                             .clicked()
                         {
-                            self.font_size = (self.font_size - 1.0).max(MIN_FONT_SIZE);
+                            self.set_font_size(self.font_size - 1.0);
                             ui.close();
                         }
                         if ui
                             .add(egui::Button::new("Reset zoom").shortcut_text("Ctrl+0"))
                             .clicked()
                         {
-                            self.font_size = DEFAULT_FONT_SIZE;
+                            self.set_font_size(DEFAULT_FONT_SIZE);
                             ui.close();
                         }
                     });
@@ -671,7 +709,9 @@ impl NotepadApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for key in keys {
-                                let tab = self.state.tabs.get(key);
+                                let Some(tab) = self.state.tabs.try_get(key) else {
+                                    continue;
+                                };
                                 let tab_name = tab.name.clone();
                                 let lock_state = match &tab.content {
                                     TabContent::Clear { .. } => None,
@@ -683,7 +723,7 @@ impl NotepadApp {
                                 let tab_id = ui.make_persistent_id(("tab_item", key));
                                 let hovered = ui.rect_contains_pointer(
                                     ui.ctx()
-                                        .memory(|m| m.area_rect(tab_id))
+                                        .data(|d| d.get_temp::<egui::Rect>(tab_id))
                                         .unwrap_or(egui::Rect::NOTHING),
                                 );
                                 let fill = if selected {
@@ -763,6 +803,8 @@ impl NotepadApp {
                                         });
                                     })
                                     .response;
+
+                                ui.ctx().data_mut(|d| d.insert_temp(tab_id, frame_resp.rect));
 
                                 let tab_interact = frame_resp.interact(egui::Sense::click());
                                 if !editing_blocked && tab_interact.clicked() {
@@ -874,9 +916,9 @@ impl NotepadApp {
         }
 
         let mut lock_active = false;
-        let active_meta = self.active_tab.map(|key| {
-            let tab = self.state.tabs.get(key);
-            match &tab.content {
+        let active_meta = self.active_tab.and_then(|key| {
+            let tab = self.state.tabs.try_get(key)?;
+            Some(match &tab.content {
                 TabContent::Clear { text } => {
                     let lines = text.lines().count().max(1);
                     let chars = text.chars().count();
@@ -888,7 +930,7 @@ impl NotepadApp {
                     (key, "Encrypted (Unlocked)", true, Some((lines, chars)))
                 }
                 TabContent::Closed { .. } => (key, "Encrypted (Locked)", false, None),
-            }
+            })
         });
 
         let editing_blocked = self.state.editing_blocked;
@@ -926,6 +968,7 @@ impl NotepadApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut toggle_wrap = false;
                         let wrap_label = if self.word_wrap { "Wrap: On" } else { "Wrap: Off" };
                         if ui
                             .add(
@@ -938,7 +981,10 @@ impl NotepadApp {
                             )
                             .clicked()
                         {
-                            self.word_wrap = !self.word_wrap;
+                            toggle_wrap = true;
+                        }
+                        if toggle_wrap {
+                            self.set_word_wrap(!self.word_wrap);
                         }
 
                         if let Some((_, kind_label, can_lock, counts)) = active_meta {
@@ -1045,7 +1091,9 @@ impl NotepadApp {
                         return;
                     };
 
-                    let tab = self.state.tabs.get_mut(key);
+                    let Some(tab) = self.state.tabs.try_get_mut(key) else {
+                        return;
+                    };
                     let tab_name = tab.name.clone();
                     let mut should_unlock = false;
 
@@ -1298,7 +1346,9 @@ impl NotepadApp {
                 }
             }
             BackupAction::SaveConfig(config) => {
-                self.state.config = config;
+                self.state.config.auto_backup = config.auto_backup;
+                self.state.config.backup_folder = config.backup_folder;
+                self.state.config.backup_file = config.backup_file;
                 if let Err(error) = self.state.config.save() {
                     self.show_error(format!("Cannot save configs: {error}"));
                 } else {
@@ -1437,7 +1487,7 @@ impl eframe::App for NotepadApp {
                     egui::Key::Equals,
                 ))
             }) {
-                self.font_size = (self.font_size + 1.0).min(MAX_FONT_SIZE);
+                self.set_font_size(self.font_size + 1.0);
             }
             if ctx.input_mut(|i| {
                 i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -1445,7 +1495,7 @@ impl eframe::App for NotepadApp {
                     egui::Key::Minus,
                 ))
             }) {
-                self.font_size = (self.font_size - 1.0).max(MIN_FONT_SIZE);
+                self.set_font_size(self.font_size - 1.0);
             }
             if ctx.input_mut(|i| {
                 i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -1453,7 +1503,7 @@ impl eframe::App for NotepadApp {
                     egui::Key::Num0,
                 ))
             }) {
-                self.font_size = DEFAULT_FONT_SIZE;
+                self.set_font_size(DEFAULT_FONT_SIZE);
             }
         }
 

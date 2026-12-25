@@ -73,7 +73,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "Notepad",
         options,
         Box::new(move |cc| {
-            let dark_mode = cc.egui_ctx.global_style().visuals.dark_mode;
+            let dark_mode = app_state
+                .config
+                .dark_mode
+                .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
             ui::theme::apply_theme(&cc.egui_ctx, dark_mode);
             activation.attach(cc.egui_ctx.clone());
             Ok(Box::new(NotepadApp::new(app_state, activation, dark_mode)))
