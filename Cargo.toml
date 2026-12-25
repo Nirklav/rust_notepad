@@ -10,7 +10,12 @@ aes-gcm = { version = "0.11", default-features = false, features = ["aes", "allo
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 zip = "0.6"
 open = "3.2.0"
-rust-crypto = "^0.2"
+aes = { version = "0.8", features = ["zeroize"] }
+cbc = { version = "0.1", features = ["zeroize"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+sha3 = { version = "0.10", features = ["zeroize"] }
+subtle = "2"
 named-lock = "0.3.0"
 thiserror = "1.0"
 base64 = "0.21.0"

@@ -1,9 +1,9 @@
 use std::io::{self, Read};
 
-use crypto::digest::Digest;
-use crypto::hmac::Hmac;
-use crypto::sha2::Sha256;
-use crypto::sha3::Sha3;
+use pbkdf2::pbkdf2_hmac;
+use sha2::{Digest, Sha256};
+use sha3::Sha3_256;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
@@ -14,9 +14,9 @@ pub(crate) type Fingerprint = [u8; 32];
 pub(crate) fn fingerprint(parts: &[&[u8]]) -> Fingerprint {
     let mut hasher = Sha256::new();
     for part in parts {
-        hasher.input(part);
+        hasher.update(part);
     }
-    finish_fingerprint(hasher)
+    hasher.finalize().into()
 }
 
 pub(crate) fn fingerprint_reader(mut reader: impl Read) -> io::Result<Fingerprint> {
@@ -24,18 +24,12 @@ pub(crate) fn fingerprint_reader(mut reader: impl Read) -> io::Result<Fingerprin
     let mut buffer = [0; 8 * 1024];
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return Ok(finish_fingerprint(hasher)),
-            Ok(count) => hasher.input(&buffer[..count]),
+            Ok(0) => return Ok(hasher.finalize().into()),
+            Ok(count) => hasher.update(&buffer[..count]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
     }
-}
-
-fn finish_fingerprint(mut hasher: Sha256) -> Fingerprint {
-    let mut result = [0; 32];
-    hasher.result(&mut result);
-    result
 }
 
 const PRE_SALT: &str =
@@ -45,24 +39,23 @@ const POST_SALT: &str =
 
 // The legacy format uses separate values for decryption and password verification.
 pub fn cypher(password: &str) -> Zeroizing<[u8; 32]> {
-    let mut hasher = Sha3::sha3_256();
-    hasher.input_str(PRE_SALT);
-    hasher.input_str(password);
-    hasher.input_str(POST_SALT);
+    let mut hasher = Sha3_256::new();
+    hasher.update(PRE_SALT.as_bytes());
+    hasher.update(password.as_bytes());
+    hasher.update(POST_SALT.as_bytes());
 
     let mut key = Zeroizing::new([0; 32]);
-    hasher.result(&mut *key);
+    hasher.finalize_into((&mut *key).into());
     key
 }
 
 pub fn storage_check(password: &str, hash_bytes: &[u8; STORAGE_HASH_SIZE]) -> Result<(), AppError> {
     let salt = &hash_bytes[..16];
     let input_dk = &hash_bytes[16..];
-    let mut mac = Hmac::new(Sha3::sha3_256(), password.as_bytes());
     let mut dk = Zeroizing::new([0; 32]);
-    crypto::pbkdf2::pbkdf2(&mut mac, salt, 100, &mut *dk);
+    pbkdf2_hmac::<Sha3_256>(password.as_bytes(), salt, 100, &mut *dk);
 
-    if crypto::util::fixed_time_eq(input_dk, &*dk) {
+    if bool::from(input_dk.ct_eq(&*dk)) {
         Ok(())
     } else {
         Err(AppError::InvalidPassword)

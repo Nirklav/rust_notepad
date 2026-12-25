@@ -1,14 +1,15 @@
 use std::io::{self, Read};
 
-use crypto::aes::{cbc_decryptor, KeySize};
-use crypto::blockmodes::NoPadding;
-use crypto::buffer::{ReadBuffer, RefReadBuffer, RefWriteBuffer, WriteBuffer};
+use aes::Aes256;
+use cbc::cipher::{BlockDecryptMut, KeyIvInit};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::encrypted_note::decode_plaintext;
 use crate::error::AppError;
 
 pub(crate) const BLOCK_LEN: usize = 16;
+
+type Aes256CbcDec = cbc::Decryptor<Aes256>;
 
 // AES-CBC is used only to read legacy notes.
 pub fn decrypt(
@@ -17,9 +18,8 @@ pub fn decrypt(
     key: &[u8; 32],
     len: usize,
 ) -> Result<String, AppError> {
-    let mut decryptor = cbc_decryptor(KeySize::KeySize256, key, iv, NoPadding);
-    let mut ciphertext = [0; BLOCK_LEN];
-    let mut scratch = Zeroizing::new([0; 2 * BLOCK_LEN]);
+    let mut decryptor = Aes256CbcDec::new(key.into(), iv.into());
+    let mut block = Zeroizing::new([0; BLOCK_LEN]);
     let mut plaintext = Zeroizing::new(Vec::new());
     plaintext
         .try_reserve_exact(len)
@@ -28,8 +28,8 @@ pub fn decrypt(
 
     loop {
         let mut filled = 0;
-        while filled < ciphertext.len() {
-            match input.read(&mut ciphertext[filled..]) {
+        while filled < block.len() {
+            match input.read(&mut block[filled..]) {
                 Ok(0) => break,
                 Ok(count) => filled += count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -43,21 +43,11 @@ pub fn decrypt(
         remaining = remaining
             .checked_sub(filled)
             .ok_or(AppError::InvalidEncryptedNote)?;
-        let mut input_buffer = RefReadBuffer::new(&ciphertext[..filled]);
-        let mut output_buffer = RefWriteBuffer::new(&mut *scratch);
-        decryptor.decrypt(&mut input_buffer, &mut output_buffer, eof)?;
-        if input_buffer.remaining() != 0 {
-            return Err(AppError::InvalidEncryptedNote);
-        }
-        let output_buffer = output_buffer.peek_read_buffer();
-        let output = output_buffer.peek_remaining();
-        if output.len() > len - plaintext.len() {
-            return Err(AppError::InvalidEncryptedNote);
-        }
-        plaintext.extend_from_slice(output);
         if eof {
             break;
         }
+        decryptor.decrypt_block_mut((&mut *block).into());
+        plaintext.extend_from_slice(&*block);
     }
 
     let text_len = strip_padding(&plaintext)?.len();

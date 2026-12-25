@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::string::FromUtf8Error;
 use serde_json;
 use getrandom;
-use crypto::symmetriccipher::SymmetricCipherError;
 use thiserror::Error;
 use zip::result::ZipError;
 
@@ -35,8 +34,6 @@ pub enum AppError {
     },
     #[error("Io error: {0}")]
     Io(#[from] io::Error),
-    #[error("Cypher error")]
-    Cypher(SymmetricCipherError),
     #[error("Random error: {0}")]
     Random(#[from] getrandom::Error),
     #[error("FromUtf8 error: {0}")]
@@ -54,11 +51,5 @@ pub enum AppError {
 impl AppError {
     pub fn internal(message: &'static str) -> Self {
         AppError::Internal(message)
-    }
-}
-
-impl From<SymmetricCipherError> for AppError {
-    fn from(e: SymmetricCipherError) -> Self {
-        AppError::Cypher(e)
     }
 }

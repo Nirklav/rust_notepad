@@ -5,9 +5,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use crypto::digest::Digest;
-use crypto::sha2::Sha256;
-use crypto::util::fixed_time_eq;
+use subtle::ConstantTimeEq;
 use reqwest::blocking::Client;
 use reqwest::{header, Url};
 use reqwest::header::HeaderMap;
@@ -142,11 +140,7 @@ fn random_oauth_value() -> Result<String, AppError> {
 }
 
 fn pkce_challenge(verifier: &str) -> String {
-    let mut digest = Sha256::new();
-    digest.input(verifier.as_bytes());
-    let mut hash = [0; 32];
-    digest.result(&mut hash);
-    URL_SAFE_NO_PAD.encode(hash)
+    URL_SAFE_NO_PAD.encode(crate::hash::fingerprint(&[verifier.as_bytes()]))
 }
 
 fn consent_url(
@@ -298,7 +292,7 @@ impl Callback {
             }
         }
         let state = params.remove("state")?;
-        if state.is_empty() || !fixed_time_eq(state.as_bytes(), expected_state.as_bytes()) {
+        if state.is_empty() || !bool::from(state.as_bytes().ct_eq(expected_state.as_bytes())) {
             return None;
         }
         match (params.remove("code"), params.remove("error")) {
