@@ -1,43 +1,55 @@
 use eframe::egui;
 
-use crate::app::NotepadApp;
+use crate::app::{AppMode, NotepadApp};
 use crate::backups::{Backup, BackupArchive};
 use crate::error::AppError;
-use crate::state::{config::Config, tabs::TabsActivity};
-use crate::tasks::{BackgroundTask, ProgressReporter, TaskError};
+use crate::hash::Fingerprint;
+use crate::state::{
+    config::{self, BackupStamp, Config},
+    tabs::TabsRevision,
+};
+use crate::tasks::{BackgroundTask, TaskError};
 
 use super::AppResource;
 
-const BACKUP_AUTO_KEY: &str = "backup-auto";
+const BACKUP_UPLOAD_AUTO_KEY: &str = "backup-upload-auto";
 
-pub(in crate::app) struct BackupTask {
-    config: Option<Config>,
-    resources: Vec<AppResource>,
+pub(in crate::app) struct UploadBackupTask {
+    config: Config,
+    archive: BackupArchive,
+    fingerprint: Fingerprint,
+    saved_rev: TabsRevision,
     dedup_key: Option<&'static str>,
 }
 
-impl BackupTask {
-    pub(in crate::app) fn auto(resources: Vec<AppResource>) -> Self {
+impl UploadBackupTask {
+    pub(in crate::app) fn new(
+        config: Config,
+        archive: BackupArchive,
+        fingerprint: Fingerprint,
+        saved_rev: TabsRevision,
+        is_auto: bool,
+    ) -> Self {
         Self {
-            config: None,
-            resources,
-            dedup_key: Some(BACKUP_AUTO_KEY),
-        }
-    }
-
-    pub(in crate::app) fn custom(config: Config, resources: Vec<AppResource>) -> Self {
-        Self {
-            config: Some(config),
-            resources,
-            dedup_key: None,
+            config,
+            archive,
+            fingerprint,
+            saved_rev,
+            dedup_key: is_auto.then_some(BACKUP_UPLOAD_AUTO_KEY),
         }
     }
 }
 
-impl BackgroundTask<NotepadApp> for BackupTask {
-    type Input = Config;
-    type State = ();
-    type Progress = ();
+pub(in crate::app) struct UploadState {
+    folder: String,
+    file: String,
+    fingerprint: Fingerprint,
+    saved_rev: TabsRevision,
+}
+
+impl BackgroundTask<NotepadApp> for UploadBackupTask {
+    type Input = (Config, BackupArchive);
+    type State = UploadState;
     type Output = Result<(), AppError>;
 
     fn name(&self) -> &'static str {
@@ -53,7 +65,7 @@ impl BackgroundTask<NotepadApp> for BackupTask {
     }
 
     fn resources(&self) -> Vec<AppResource> {
-        self.resources.clone()
+        vec![AppResource::RemoteBackup]
     }
 
     fn dedup_key(&self) -> Option<&'static str> {
@@ -65,30 +77,51 @@ impl BackgroundTask<NotepadApp> for BackupTask {
         app: &mut NotepadApp,
         _ctx: &egui::Context,
     ) -> Option<(Self::Input, Self::State)> {
-        if app.last_save_failed || app.has_exit_confirm() || app.restore_rollback_failed {
+        if app.has_exit_confirm()
+            || matches!(app.mode, AppMode::RecoveryRequired | AppMode::ForceExiting)
+        {
             return None;
         }
-        let config = self
-            .config
-            .or_else(|| app.state.config.auto_backup.then(|| app.state.config.clone()))?;
-        app.state.tabs.set_activity(TabsActivity::Saving);
-        Some((config, ()))
+        if self.dedup_key.is_some() {
+            let expected = config::encode_fingerprint(self.fingerprint);
+            if app.state.config.last_backup.as_ref().is_some_and(|stamp| {
+                stamp.matches_target(&self.config) && stamp.fingerprint == expected
+            }) {
+                return None;
+            }
+        }
+        let state = UploadState {
+            folder: self.config.backup_folder.clone(),
+            file: self.config.backup_file.clone(),
+            fingerprint: self.fingerprint,
+            saved_rev: self.saved_rev,
+        };
+        Some(((self.config, self.archive), state))
     }
 
-    fn run(config: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
-        let archive = BackupArchive::create()?;
+    fn run((config, archive): Self::Input) -> Self::Output {
         Backup::google_drive()?.backup((&config.backup_folder, &config.backup_file), &archive)
     }
 
     fn finish(
-        _state: Self::State,
+        state: Self::State,
         app: &mut NotepadApp,
         _ctx: &egui::Context,
         result: Result<Self::Output, TaskError>,
     ) {
-        app.state.tabs.set_activity(TabsActivity::Idle);
         match result {
-            Ok(Ok(())) => app.set_notice("Backup uploaded to Google Drive"),
+            Ok(Ok(())) => {
+                let stamp = BackupStamp::new(state.folder, state.file, state.fingerprint);
+                if stamp.matches_target(&app.state.config) {
+                    app.state.config.last_backup = Some(stamp);
+                    let _ = app.state.config.save();
+                }
+                if app.state.tabs.revision() == state.saved_rev {
+                    app.set_notice("Backup uploaded to Google Drive");
+                } else {
+                    app.set_notice("Backup uploaded (unsaved edits remain)");
+                }
+            }
             Ok(Err(error)) => app.backup_failed(error),
             Err(error) => app.backup_failed(error.into()),
         }

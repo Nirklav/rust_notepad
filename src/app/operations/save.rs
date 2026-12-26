@@ -1,17 +1,30 @@
 use eframe::egui;
 
-use crate::app::NotepadApp;
+use crate::app::{AppMode, NotepadApp};
+use crate::backups::BackupArchive;
 use crate::error::AppError;
-use crate::state::tabs::{SavedNotes, Tabs, TabsActivity};
-use crate::tasks::{BackgroundTask, ProgressReporter, TaskError};
+use crate::hash::Fingerprint;
+use crate::state::{
+    self,
+    config::Config,
+    tabs::{SavedNotes, Tabs, TabsRevision},
+};
+use crate::tasks::{BackgroundTask, TaskError};
 
-use super::AppResource;
+use super::{backup::UploadBackupTask, AppResource};
 
 const SAVE_AUTO_KEY: &str = "save-auto";
+
+enum BackupAfter {
+    None,
+    Auto,
+    Custom(Config),
+}
 
 pub(in crate::app) struct SaveNotesTask {
     resources: Vec<AppResource>,
     dedup_key: Option<&'static str>,
+    backup_after: BackupAfter,
 }
 
 impl SaveNotesTask {
@@ -19,6 +32,7 @@ impl SaveNotesTask {
         Self {
             resources,
             dedup_key: Some(SAVE_AUTO_KEY),
+            backup_after: BackupAfter::Auto,
         }
     }
 
@@ -26,19 +40,46 @@ impl SaveNotesTask {
         Self {
             resources,
             dedup_key: None,
+            backup_after: BackupAfter::None,
+        }
+    }
+
+    pub(in crate::app) fn manual_with_backup(resources: Vec<AppResource>, config: Config) -> Self {
+        Self {
+            resources,
+            dedup_key: None,
+            backup_after: BackupAfter::Custom(config),
         }
     }
 }
 
+pub(in crate::app) struct PackRequest {
+    config: Config,
+    skip_if: Option<String>,
+    is_auto: bool,
+}
+
+pub(in crate::app) enum PackedBackup {
+    Ready {
+        config: Config,
+        archive: BackupArchive,
+        fingerprint: Fingerprint,
+        is_auto: bool,
+    },
+    Failed(AppError),
+}
+
 pub(in crate::app) enum SaveOutput {
-    Saved(SavedNotes),
+    Saved {
+        saved: SavedNotes,
+        packed: Option<PackedBackup>,
+    },
     Failed(SavedNotes, AppError),
 }
 
 impl BackgroundTask<NotepadApp> for SaveNotesTask {
-    type Input = Tabs;
-    type State = ();
-    type Progress = ();
+    type Input = (Tabs, Option<PackRequest>);
+    type State = TabsRevision;
     type Output = SaveOutput;
 
     fn name(&self) -> &'static str {
@@ -66,42 +107,99 @@ impl BackgroundTask<NotepadApp> for SaveNotesTask {
         app: &mut NotepadApp,
         _ctx: &egui::Context,
     ) -> Option<(Self::Input, Self::State)> {
-        if app.has_exit_confirm() || app.restore_rollback_failed {
+        if app.has_exit_confirm() || app.mode == AppMode::RecoveryRequired {
             return None;
         }
-        app.last_save_failed = false;
-        app.state.tabs.set_activity(TabsActivity::Saving);
-        Some((app.state.tabs.clone(), ()))
+        let pack = match self.backup_after {
+            BackupAfter::None => None,
+            BackupAfter::Auto => app.state.config.auto_backup.then(|| {
+                let config = app.state.config.clone();
+                let skip_if = config
+                    .last_backup
+                    .as_ref()
+                    .filter(|stamp| stamp.matches_target(&config))
+                    .map(|stamp| stamp.fingerprint.clone());
+                PackRequest {
+                    config,
+                    skip_if,
+                    is_auto: true,
+                }
+            }),
+            BackupAfter::Custom(config) => Some(PackRequest {
+                config,
+                skip_if: None,
+                is_auto: false,
+            }),
+        };
+        let revision = app.state.tabs.revision();
+        Some(((app.state.tabs.clone(), pack), revision))
     }
 
-    fn run(tabs: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
+    fn run((tabs, pack): Self::Input) -> Self::Output {
         let (saved, result) = tabs.save();
-        match result {
-            Ok(()) => SaveOutput::Saved(saved),
-            Err(error) => SaveOutput::Failed(saved, error),
+        if let Err(error) = result {
+            return SaveOutput::Failed(saved, error);
         }
+
+        let packed = pack.and_then(|req| {
+            let result = (|| {
+                let folder = state::docs_path()?;
+                BackupArchive::create_if_changed(&folder, req.skip_if.as_deref())
+            })();
+            match result {
+                Ok(Some((archive, fingerprint))) => Some(PackedBackup::Ready {
+                    config: req.config,
+                    archive,
+                    fingerprint,
+                    is_auto: req.is_auto,
+                }),
+                Ok(None) => None,
+                Err(error) => Some(PackedBackup::Failed(error)),
+            }
+        });
+
+        SaveOutput::Saved { saved, packed }
     }
 
     fn finish(
-        _state: Self::State,
+        saved_rev: Self::State,
         app: &mut NotepadApp,
-        _ctx: &egui::Context,
+        ctx: &egui::Context,
         result: Result<Self::Output, TaskError>,
     ) {
-        app.state.tabs.set_activity(TabsActivity::Idle);
         match result {
-            Ok(SaveOutput::Saved(saved)) => {
+            Ok(SaveOutput::Saved { saved, packed }) => {
                 app.state.tabs.record_saved(saved);
                 app.state.tabs.saved();
-                app.set_notice("All notes saved");
+                match packed {
+                    Some(PackedBackup::Ready {
+                        config,
+                        archive,
+                        fingerprint,
+                        is_auto,
+                    }) => {
+                        app.spawn(
+                            ctx,
+                            UploadBackupTask::new(config, archive, fingerprint, saved_rev, is_auto),
+                        );
+                    }
+                    Some(PackedBackup::Failed(error)) => {
+                        app.backup_failed(error);
+                    }
+                    None => {
+                        if app.state.tabs.revision() == saved_rev {
+                            app.set_notice("All notes saved");
+                        } else {
+                            app.set_notice("Saved earlier snapshot (unsaved edits remain)");
+                        }
+                    }
+                }
             }
             Ok(SaveOutput::Failed(saved, error)) => {
-                app.last_save_failed = true;
                 app.state.tabs.record_saved(saved);
                 app.fail(format!("Could not save all notes locally. {error}"), true);
             }
             Err(error) => {
-                app.last_save_failed = true;
                 let error = AppError::from(error);
                 app.fail(format!("Could not save all notes locally. {error}"), true);
             }

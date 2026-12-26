@@ -68,14 +68,14 @@ impl TabContent {
         }
     }
 
-    pub fn new(password: Option<String>) -> Result<Self, AppError> {
+    pub fn new(password: Option<Zeroizing<String>>) -> Result<Self, AppError> {
         Ok(match password {
             None => TabContent::Clear {
                 text: NoteText::new(),
             },
-            Some(password) => TabContent::Opened {
+            Some(mut password) => TabContent::Opened {
                 text: NoteText::new(),
-                password,
+                password: std::mem::take(&mut *password),
             },
         })
     }

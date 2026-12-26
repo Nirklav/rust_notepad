@@ -48,7 +48,7 @@ impl NotepadApp {
 
                         if ui
                             .add_enabled(
-                                !self.exit_planned,
+                                !self.is_exiting(),
                                 egui::Button::new("Backups…"),
                             )
                             .clicked()
@@ -61,7 +61,7 @@ impl NotepadApp {
                         ui.separator();
 
                         if ui
-                            .add_enabled(!self.exit_planned, egui::Button::new("Exit"))
+                            .add_enabled(!self.is_exiting(), egui::Button::new("Exit"))
                             .clicked()
                         {
                             self.request_exit(&ctx);
@@ -106,7 +106,7 @@ impl NotepadApp {
 
                     if ui
                         .add_enabled(
-                            !self.exit_planned,
+                            !self.is_exiting(),
                             egui::Button::new("About").frame(false),
                         )
                         .clicked()

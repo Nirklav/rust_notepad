@@ -57,14 +57,6 @@ impl fmt::Debug for SaveStamp {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum TabActivity {
-    #[default]
-    Idle,
-    Locking,
-    Unlocking,
-}
-
 #[derive(Clone, Debug)]
 pub struct Tab {
     pub id: u64,
@@ -72,7 +64,6 @@ pub struct Tab {
     filename: String,
     pub content: TabContent,
     save_stamp: Option<SaveStamp>,
-    activity: TabActivity,
 }
 
 impl PartialEq for Tab {
@@ -84,8 +75,36 @@ impl PartialEq for Tab {
     }
 }
 
+pub(super) struct StagedSave {
+    temp_path: PathBuf,
+    target_path: PathBuf,
+    stamp: Option<SaveStamp>,
+    committed: bool,
+}
+
+impl StagedSave {
+    pub(super) fn commit(mut self) -> Result<Option<SaveStamp>, AppError> {
+        // A same-directory rename replaces the destination in one operation, including on Windows.
+        fs::rename(&self.temp_path, &self.target_path)?;
+        self.committed = true;
+        Ok(self.stamp.take())
+    }
+}
+
+impl Drop for StagedSave {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
 impl Tab {
-    pub fn new(id: u64, name: String, password: Option<String>) -> Result<Self, AppError> {
+    pub fn new(
+        id: u64,
+        name: String,
+        password: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<Self, AppError> {
         let dir = state::docs_path()?;
         Self::new_in(id, name, password, &dir)
     }
@@ -93,10 +112,10 @@ impl Tab {
     pub(super) fn new_in(
         id: u64,
         name: String,
-        password: Option<String>,
+        password: Option<zeroize::Zeroizing<String>>,
         dir: &Path,
     ) -> Result<Self, AppError> {
-        if password.as_deref().is_some_and(str::is_empty) {
+        if password.as_deref().is_some_and(String::is_empty) {
             return Err(AppError::InvalidPassword);
         }
         let filename = format!("{name}.txt");
@@ -139,7 +158,6 @@ impl Tab {
             filename,
             content,
             save_stamp,
-            activity: TabActivity::Idle,
         })
     }
 
@@ -155,16 +173,14 @@ impl Tab {
             filename: filename.to_string(),
             content: TabContent::read(&mut file)?,
             save_stamp: None,
-            activity: TabActivity::Idle,
         })
     }
 
-    pub fn is_busy(&self) -> bool {
-        self.activity != TabActivity::Idle
-    }
-
-    pub(crate) fn set_activity(&mut self, activity: TabActivity) {
-        self.activity = activity;
+    pub(crate) fn doc_rev(&self) -> Option<u64> {
+        match &self.content {
+            TabContent::Clear { text } | TabContent::Opened { text, .. } => Some(text.doc_rev()),
+            TabContent::Closed { .. } => None,
+        }
     }
 
     pub(super) fn file_name(&self) -> &str {
@@ -205,7 +221,7 @@ impl Tab {
         self.save_stamp = Some(stamp);
     }
 
-    pub(super) fn save_to(&self, path: &Path) -> Result<Option<SaveStamp>, AppError> {
+    pub(super) fn stage_save_to(&self, path: &Path) -> Result<Option<StagedSave>, AppError> {
         if !self.opened() {
             return Ok(None);
         }
@@ -222,23 +238,28 @@ impl Tab {
             Uuid::new_v4()
         ));
         let mut saving_file = File::options().write(true).create_new(true).open(&saving_path)?;
-        let written = self.content.save(&mut saving_file).and_then(|envelope| {
-            saving_file.sync_all()?;
-            Ok(envelope)
-        });
+        let mut staged = StagedSave {
+            temp_path: saving_path,
+            target_path: path.to_path_buf(),
+            stamp: None,
+            committed: false,
+        };
+
+        let envelope = self.content.save(&mut saving_file)?;
+        saving_file.sync_all()?;
         drop(saving_file);
 
-        let result = written.and_then(|envelope| {
-            let metadata = note_metadata(path)?;
-            state::preserve_permissions(path, &saving_path, &metadata)?;
-            // A same-directory rename replaces the destination in one operation, including on Windows.
-            fs::rename(&saving_path, path)?;
-            Ok(text.zip(envelope).map(|(text, envelope)| SaveStamp { text, envelope }))
-        });
-        if result.is_err() {
-            let _ = fs::remove_file(&saving_path);
+        let metadata = note_metadata(path)?;
+        state::preserve_permissions(path, &staged.temp_path, &metadata)?;
+        staged.stamp = text.zip(envelope).map(|(text, envelope)| SaveStamp { text, envelope });
+        Ok(Some(staged))
+    }
+
+    pub(super) fn save_to(&self, path: &Path) -> Result<Option<SaveStamp>, AppError> {
+        match self.stage_save_to(path)? {
+            Some(staged) => staged.commit(),
+            None => Ok(None),
         }
-        result
     }
 
     pub fn remove(&self) -> Result<PathBuf, AppError> {
@@ -357,7 +378,8 @@ mod tests {
         let path = dir.0.join("note.txt");
         File::create(&path).unwrap();
         let mut tabs = Tabs::load_from(&dir.0).unwrap();
-        tabs.get_mut(1).content = TabContent::new(Some("passphrase".into())).unwrap();
+        tabs.get_mut(1).content =
+            TabContent::new(Some(zeroize::Zeroizing::new("passphrase".to_string()))).unwrap();
         let snapshot = tabs.clone();
         let TabContent::Opened { text, .. } = &mut tabs.get_mut(1).content else {
             panic!("Expected an open protected note");
@@ -416,7 +438,6 @@ mod tests {
             filename: "note.txt".to_string(),
             content: TabContent::Clear { text: NoteText::from("new note") },
             save_stamp: None,
-            activity: TabActivity::Idle,
         };
 
         assert!(matches!(
@@ -525,7 +546,6 @@ mod tests {
             filename: "note.txt".to_string(),
             content: TabContent::closed(),
             save_stamp: None,
-            activity: TabActivity::Idle,
         };
 
         tab.save_to(&path).unwrap();
@@ -535,8 +555,13 @@ mod tests {
     #[test]
     fn new_protected_tab_writes_envelope_immediately_and_sets_save_stamp() {
         let dir = TestDir::new();
-        let tab = Tab::new_in(1, "secret_note".to_string(), Some("secret".to_string()), &dir.0)
-            .unwrap();
+        let tab = Tab::new_in(
+            1,
+            "secret_note".to_string(),
+            Some(zeroize::Zeroizing::new("secret".to_string())),
+            &dir.0,
+        )
+        .unwrap();
         let path = dir.0.join("secret_note.txt");
 
         let written = fs::read(&path).unwrap();
@@ -557,7 +582,12 @@ mod tests {
     #[test]
     fn new_protected_tab_rejects_empty_password_without_creating_file() {
         let dir = TestDir::new();
-        let result = Tab::new_in(1, "empty_pw".to_string(), Some(String::new()), &dir.0);
+        let result = Tab::new_in(
+            1,
+            "empty_pw".to_string(),
+            Some(zeroize::Zeroizing::new(String::new())),
+            &dir.0,
+        );
         assert!(matches!(result, Err(AppError::InvalidPassword)));
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
     }
@@ -565,8 +595,13 @@ mod tests {
     #[test]
     fn remove_in_moves_note_to_excluded_temp_without_rewriting() {
         let dir = TestDir::new();
-        let mut tab = Tab::new_in(1, "secret".to_string(), Some("passphrase".to_string()), &dir.0)
-            .unwrap();
+        let mut tab = Tab::new_in(
+            1,
+            "secret".to_string(),
+            Some(zeroize::Zeroizing::new("passphrase".to_string())),
+            &dir.0,
+        )
+        .unwrap();
         let path = dir.0.join("secret.txt");
         let original = fs::read(&path).unwrap();
 

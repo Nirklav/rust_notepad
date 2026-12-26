@@ -1,8 +1,39 @@
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use serde::{Serialize, Deserialize};
 use uuid::Uuid;
 use crate::{AppError, exe_directory};
+use crate::hash::Fingerprint;
+
+pub(crate) fn encode_fingerprint(fingerprint: Fingerprint) -> String {
+    let mut out = String::with_capacity(fingerprint.len() * 2);
+    for byte in fingerprint {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BackupStamp {
+    pub folder: String,
+    pub file: String,
+    pub fingerprint: String,
+}
+
+impl BackupStamp {
+    pub(crate) fn new(folder: String, file: String, fingerprint: Fingerprint) -> Self {
+        Self {
+            folder,
+            file,
+            fingerprint: encode_fingerprint(fingerprint),
+        }
+    }
+
+    pub(crate) fn matches_target(&self, config: &Config) -> bool {
+        self.folder == config.backup_folder && self.file == config.backup_file
+    }
+}
 
 fn default_word_wrap() -> bool {
     true
@@ -34,7 +65,9 @@ pub struct Config {
     #[serde(default = "default_width")]
     pub width: f32,
     #[serde(default = "default_height")]
-    pub height: f32
+    pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_backup: Option<BackupStamp>,
 }
 
 impl Config {
@@ -52,7 +85,8 @@ impl Config {
                 word_wrap: default_word_wrap(),
                 font_size: default_font_size(),
                 width: default_width(),
-                height: default_height()
+                height: default_height(),
+                last_backup: None,
             };
             empty.save_to(&config_path)?;
             Ok(empty)
@@ -122,7 +156,8 @@ mod tests {
             word_wrap: true,
             font_size: 14.0,
             width: 1000.0,
-            height: 660.0
+            height: 660.0,
+            last_backup: None,
         };
 
         first.save_to(&path).unwrap();
@@ -138,7 +173,12 @@ mod tests {
             word_wrap: false,
             font_size: 16.0,
             width: 1000.0,
-            height: 660.0
+            height: 660.0,
+            last_backup: Some(BackupStamp::new(
+                "MyBackups".to_string(),
+                "notes.zip".to_string(),
+                [0xab; 32],
+            )),
         };
         second.save_to(&path).unwrap();
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
@@ -169,7 +209,8 @@ mod tests {
                 word_wrap: true,
                 font_size: 14.0,
                 width: 1000.0,
-                height: 660.0   
+                height: 660.0,
+                last_backup: None,
             }
         );
     }

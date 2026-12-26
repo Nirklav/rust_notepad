@@ -29,16 +29,10 @@ pub enum UiPriority {
     Low,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum UiKey {
-    Static(&'static str),
-    TaskProgress(u64),
-}
-
 struct PriorityLane<A> {
     fifo: VecDeque<Box<dyn UiAction<A>>>,
-    coalesced_order: VecDeque<UiKey>,
-    coalesced: HashMap<UiKey, Box<dyn UiAction<A>>>,
+    coalesced_order: VecDeque<&'static str>,
+    coalesced: HashMap<&'static str, Box<dyn UiAction<A>>>,
 }
 
 impl<A> Default for PriorityLane<A> {
@@ -56,10 +50,16 @@ impl<A> PriorityLane<A> {
         self.fifo.push_back(action);
     }
 
-    fn push_coalesced(&mut self, key: UiKey, action: Box<dyn UiAction<A>>) {
-        if self.coalesced.insert(key, action).is_none() {
+    fn push_coalesced(
+        &mut self,
+        key: &'static str,
+        action: Box<dyn UiAction<A>>,
+    ) -> Option<Box<dyn UiAction<A>>> {
+        let replaced = self.coalesced.insert(key, action);
+        if replaced.is_none() {
             self.coalesced_order.push_back(key);
         }
+        replaced
     }
 
     fn drain_into(&mut self, out: &mut Vec<Box<dyn UiAction<A>>>) {
@@ -69,12 +69,6 @@ impl<A> PriorityLane<A> {
                 out.push(action);
             }
         }
-    }
-
-    fn clear(&mut self) {
-        self.fifo.clear();
-        self.coalesced_order.clear();
-        self.coalesced.clear();
     }
 }
 
@@ -156,7 +150,7 @@ impl<A: 'static> UiHandle<A> {
     pub fn post_coalesced(
         &self,
         priority: UiPriority,
-        key: UiKey,
+        key: &'static str,
         action: impl FnOnce(&mut A, &egui::Context) + Send + 'static,
     ) {
         self.post_coalesced_action(priority, key, action);
@@ -165,21 +159,22 @@ impl<A: 'static> UiHandle<A> {
     pub fn post_coalesced_action(
         &self,
         priority: UiPriority,
-        key: UiKey,
+        key: &'static str,
         action: impl UiAction<A>,
     ) {
-        let wake_ctx = {
+        let (wake_ctx, replaced) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
             if inner.closed {
                 return;
             }
-            inner
+            let replaced = inner
                 .lane_mut(priority)
                 .push_coalesced(key, Box::new(action));
-            inner.ctx.clone()
+            (inner.ctx.clone(), replaced)
         };
+        drop(replaced);
         if let Some(ctx) = wake_ctx {
             ctx.request_repaint();
         }
@@ -210,11 +205,13 @@ impl<A> UiQueue<A> {
 
 impl<A> Drop for UiQueue<A> {
     fn drop(&mut self) {
+        let mut dropped = Vec::new();
         if let Ok(mut inner) = self.inner.lock() {
             inner.closed = true;
-            inner.normal.clear();
-            inner.low.clear();
+            inner.normal.drain_into(&mut dropped);
+            inner.low.drain_into(&mut dropped);
         }
+        drop(dropped);
     }
 }
 
@@ -229,38 +226,6 @@ pub fn ui_channel<A>() -> (UiHandle<A>, UiQueue<A>) {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct TaskId(u64);
-
-/// Sends progress updates from a background task back to the UI thread.
-///
-/// Updates sent after the task has finished are safely ignored.
-pub struct ProgressReporter<P> {
-    report_ordered: Arc<dyn Fn(P) + Send + Sync>,
-    report_latest: Arc<dyn Fn(P) + Send + Sync>,
-}
-
-impl<P> Clone for ProgressReporter<P> {
-    fn clone(&self) -> Self {
-        Self {
-            report_ordered: Arc::clone(&self.report_ordered),
-            report_latest: Arc::clone(&self.report_latest),
-        }
-    }
-}
-
-impl<P> ProgressReporter<P> {
-    /// Delivers every progress event in order (unbounded queue).
-    #[allow(dead_code)]
-    pub fn report(&self, progress: P) {
-        (self.report_ordered)(progress);
-    }
-
-    /// Delivers only the most recent progress value, replacing any pending
-    /// progress update for this task that has not yet been processed by the UI.
-    #[allow(dead_code)]
-    pub fn report_latest(&self, progress: P) {
-        (self.report_latest)(progress);
-    }
-}
 
 #[derive(Debug)]
 pub enum TaskError {
@@ -282,7 +247,6 @@ impl From<TaskError> for AppError {
 pub trait BackgroundTask<A: HasTaskRunner>: Sized + 'static {
     type Input: Send + 'static;
     type State: 'static;
-    type Progress: Send + 'static;
     type Output: Send + 'static;
 
     fn name(&self) -> &'static str {
@@ -307,15 +271,7 @@ pub trait BackgroundTask<A: HasTaskRunner>: Sized + 'static {
 
     fn prepare(self, app: &mut A, ctx: &egui::Context) -> Option<(Self::Input, Self::State)>;
 
-    fn run(input: Self::Input, progress: &ProgressReporter<Self::Progress>) -> Self::Output;
-
-    fn on_progress(
-        _state: &mut Self::State,
-        _app: &mut A,
-        _ctx: &egui::Context,
-        _progress: Self::Progress,
-    ) {
-    }
+    fn run(input: Self::Input) -> Self::Output;
 
     fn finish(
         state: Self::State,
@@ -332,7 +288,7 @@ pub trait HasTaskRunner: Sized + 'static {
 }
 
 struct ActiveTask<R> {
-    state: Option<Box<dyn Any>>,
+    state: Box<dyn Any>,
     status: &'static str,
     important: bool,
     resources: Vec<R>,
@@ -397,10 +353,19 @@ impl<A: 'static, R: Eq + Hash + Clone + 'static> TaskRunner<A, R> {
                 .any(|task| task.resources.contains(resource))
     }
 
-    pub fn has_pending_exact(&self, resources: &[R]) -> bool {
-        self.pending
-            .iter()
-            .any(|task| task.resources.as_slice() == resources)
+    pub fn has_exact_resources(&self, resources: &[R]) -> bool {
+        let target: HashSet<&R> = resources.iter().collect();
+        let matches = |task_resources: &[R]| {
+            let set: HashSet<&R> = task_resources.iter().collect();
+            set == target
+        };
+        self.active
+            .values()
+            .any(|task| matches(&task.resources))
+            || self
+                .pending
+                .iter()
+                .any(|task| matches(&task.resources))
     }
 
     pub fn statuses(&self) -> Vec<TaskStatus> {
@@ -452,7 +417,7 @@ impl<A: 'static, R: Eq + Hash + Clone + 'static> TaskRunner<A, R> {
         self.active.insert(
             id,
             ActiveTask {
-                state: Some(Box::new(state)),
+                state: Box::new(state),
                 status,
                 important,
                 resources,
@@ -460,28 +425,10 @@ impl<A: 'static, R: Eq + Hash + Clone + 'static> TaskRunner<A, R> {
         );
     }
 
-    fn take_state<S: 'static>(&mut self, id: TaskId) -> Option<S> {
-        let state = self.active.get_mut(&id)?.state.take()?;
-        match state.downcast::<S>() {
-            Ok(state) => Some(*state),
-            Err(_) => {
-                debug_assert!(false, "TaskId {:?} state type mismatch", id);
-                None
-            }
-        }
-    }
-
-    fn restore_state<S: 'static>(&mut self, id: TaskId, state: S) {
-        if let Some(entry) = self.active.get_mut(&id) {
-            entry.state = Some(Box::new(state));
-        }
-    }
-
     fn take<S: 'static>(&mut self, id: TaskId) -> Option<S> {
         let entry = self.active.remove(&id)?;
         self.active_order.retain(|&active_id| active_id != id);
-        let state = entry.state?;
-        match state.downcast::<S>() {
+        match entry.state.downcast::<S>() {
             Ok(state) => Some(*state),
             Err(_) => {
                 debug_assert!(false, "TaskId {:?} state type mismatch", id);
@@ -519,38 +466,11 @@ where
     let id = runner.allocate_id();
     let ui = runner.ui_handle();
 
-    let ordered_ui = ui.clone();
-    let latest_ui = ui.clone();
-    let progress = ProgressReporter {
-        report_ordered: Arc::new(move |value: T::Progress| {
-            ordered_ui.post(move |app: &mut A, ctx: &egui::Context| {
-                if let Some(mut state) = app.task_runner_mut().take_state::<T::State>(id) {
-                    T::on_progress(&mut state, app, ctx, value);
-                    app.task_runner_mut().restore_state(id, state);
-                }
-            });
-        }),
-        report_latest: Arc::new(move |value: T::Progress| {
-            latest_ui.post_coalesced(
-                UiPriority::Normal,
-                UiKey::TaskProgress(id.0),
-                move |app: &mut A, ctx: &egui::Context| {
-                    if let Some(mut state) = app.task_runner_mut().take_state::<T::State>(id) {
-                        T::on_progress(&mut state, app, ctx, value);
-                        app.task_runner_mut().restore_state(id, state);
-                    }
-                },
-            );
-        }),
-    };
-
     let started = thread::Builder::new().name(name.into()).spawn(move || {
-        let result = catch_unwind(AssertUnwindSafe(move || T::run(input, &progress))).map_err(
-            |payload| {
-                log_task_panic(name, payload.as_ref());
-                TaskError::Panicked
-            },
-        );
+        let result = catch_unwind(AssertUnwindSafe(move || T::run(input))).map_err(|payload| {
+            log_task_panic(name, payload.as_ref());
+            TaskError::Panicked
+        });
         ui.post(move |app: &mut A, ctx: &egui::Context| {
             if let Some(state) = app.task_runner_mut().take::<T::State>(id) {
                 T::finish(state, app, ctx, result);
@@ -611,8 +531,23 @@ where
     let resources = task.resources();
     let dedup_key = task.dedup_key();
 
+    let replaced = dedup_key
+        .and_then(|key| {
+            let runner = app.task_runner_mut();
+            runner
+                .pending
+                .iter()
+                .position(|entry| entry.dedup_key == Some(key))
+                .and_then(|idx| runner.pending.remove(idx))
+        })
+        .is_some();
+
     if app.task_runner_mut().can_start_now(&resources) {
-        return start_task_now(app, ctx, task);
+        let started = start_task_now(app, ctx, task);
+        if replaced {
+            pump_pending_tasks(app, ctx);
+        }
+        return started;
     }
 
     let pending = PendingTask {
@@ -625,17 +560,7 @@ where
         }),
     };
 
-    let runner = app.task_runner_mut();
-    let replaced = dedup_key
-        .and_then(|key| {
-            runner
-                .pending
-                .iter()
-                .position(|entry| entry.dedup_key == Some(key))
-                .and_then(|idx| runner.pending.remove(idx))
-        })
-        .is_some();
-    runner.pending.push_back(pending);
+    app.task_runner_mut().pending.push_back(pending);
     if replaced {
         pump_pending_tasks(app, ctx);
     }
@@ -701,85 +626,30 @@ mod tests {
     impl BackgroundTask<TestApp> for CountingTask {
         type Input = Vec<&'static str>;
         type State = usize;
-        type Progress = &'static str;
         type Output = usize;
 
-        fn prepare(self, app: &mut TestApp, _ctx: &egui::Context) -> Option<(Self::Input, Self::State)> {
+        fn prepare(
+            self,
+            app: &mut TestApp,
+            _ctx: &egui::Context,
+        ) -> Option<(Self::Input, Self::State)> {
             app.events.push("prepare".into());
-            Some((self.steps, 0))
+            let expected = self.steps.len();
+            Some((self.steps, expected))
         }
 
-        fn run(input: Self::Input, progress: &ProgressReporter<Self::Progress>) -> Self::Output {
-            for step in &input {
-                progress.report(*step);
-            }
+        fn run(input: Self::Input) -> Self::Output {
             input.len()
         }
 
-        fn on_progress(
-            seen: &mut Self::State,
-            app: &mut TestApp,
-            _ctx: &egui::Context,
-            progress: Self::Progress,
-        ) {
-            *seen += 1;
-            app.events.push(format!("progress:{progress}"));
-        }
-
         fn finish(
-            seen: Self::State,
+            expected: Self::State,
             app: &mut TestApp,
             _ctx: &egui::Context,
             result: Result<Self::Output, TaskError>,
         ) {
             let count = result.unwrap();
-            app.events.push(format!("finish:{count}:seen={seen}"));
-            app.done = true;
-        }
-    }
-
-    struct LatestProgressTask {
-        gate: mpsc::Receiver<()>,
-    }
-
-    impl BackgroundTask<TestApp> for LatestProgressTask {
-        type Input = mpsc::Receiver<()>;
-        type State = ();
-        type Progress = usize;
-        type Output = ProgressReporter<usize>;
-
-        fn prepare(self, _app: &mut TestApp, _ctx: &egui::Context) -> Option<(Self::Input, Self::State)> {
-            Some((self.gate, ()))
-        }
-
-        fn run(gate: Self::Input, progress: &ProgressReporter<Self::Progress>) -> Self::Output {
-            for step in 1..=10 {
-                progress.report_latest(step);
-            }
-            let _ = gate.recv_timeout(Duration::from_secs(2));
-            progress.clone()
-        }
-
-        fn on_progress(
-            _state: &mut Self::State,
-            app: &mut TestApp,
-            _ctx: &egui::Context,
-            progress: Self::Progress,
-        ) {
-            app.events.push(format!("latest:{progress}"));
-        }
-
-        fn finish(
-            _state: Self::State,
-            app: &mut TestApp,
-            _ctx: &egui::Context,
-            result: Result<Self::Output, TaskError>,
-        ) {
-            let reporter = result.unwrap();
-            // Reporting after finish must be safely ignored.
-            reporter.report(999);
-            reporter.report_latest(1000);
-            app.events.push("finished".into());
+            app.events.push(format!("finish:{count}:expected={expected}"));
             app.done = true;
         }
     }
@@ -789,15 +659,18 @@ mod tests {
     impl BackgroundTask<TestApp> for CanceledTask {
         type Input = ();
         type State = ();
-        type Progress = ();
         type Output = ();
 
-        fn prepare(self, app: &mut TestApp, _ctx: &egui::Context) -> Option<(Self::Input, Self::State)> {
+        fn prepare(
+            self,
+            app: &mut TestApp,
+            _ctx: &egui::Context,
+        ) -> Option<(Self::Input, Self::State)> {
             app.events.push("canceled".into());
             None
         }
 
-        fn run(_input: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
+        fn run(_input: Self::Input) -> Self::Output {
             unreachable!("canceled task should not run")
         }
 
@@ -816,14 +689,17 @@ mod tests {
     impl BackgroundTask<TestApp> for PanickingTask {
         type Input = ();
         type State = ();
-        type Progress = ();
         type Output = ();
 
-        fn prepare(self, _app: &mut TestApp, _ctx: &egui::Context) -> Option<(Self::Input, Self::State)> {
+        fn prepare(
+            self,
+            _app: &mut TestApp,
+            _ctx: &egui::Context,
+        ) -> Option<(Self::Input, Self::State)> {
             Some(((), ()))
         }
 
-        fn run(_input: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
+        fn run(_input: Self::Input) -> Self::Output {
             panic!("boom");
         }
 
@@ -847,14 +723,17 @@ mod tests {
     impl BackgroundTask<TestApp> for ChainedTask {
         type Input = &'static str;
         type State = Option<&'static str>;
-        type Progress = ();
         type Output = &'static str;
 
-        fn prepare(self, _app: &mut TestApp, _ctx: &egui::Context) -> Option<(Self::Input, Self::State)> {
+        fn prepare(
+            self,
+            _app: &mut TestApp,
+            _ctx: &egui::Context,
+        ) -> Option<(Self::Input, Self::State)> {
             Some((self.label, self.next))
         }
 
-        fn run(label: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
+        fn run(label: Self::Input) -> Self::Output {
             label
         }
 
@@ -881,7 +760,7 @@ mod tests {
     }
 
     #[test]
-    fn runs_prepare_background_progress_and_finish_in_order() {
+    fn runs_prepare_background_and_finish_in_order() {
         let (mut app, handle) = TestApp::new();
         let ctx = egui::Context::default();
         handle.attach(ctx.clone());
@@ -895,34 +774,7 @@ mod tests {
         ));
         app.pump_until(&ctx, |app| app.done);
 
-        assert_eq!(
-            app.events,
-            vec!["prepare", "progress:one", "progress:two", "finish:2:seen=2"]
-        );
-        assert!(!app.runner.has_active());
-    }
-
-    #[test]
-    fn report_latest_coalesces_and_ignores_late_progress_after_finish() {
-        let (mut app, handle) = TestApp::new();
-        let ctx = egui::Context::default();
-        handle.attach(ctx.clone());
-
-        let (tx, rx) = mpsc::channel();
-        assert!(spawn_task(&mut app, &ctx, LatestProgressTask { gate: rx }));
-        // Wait for the background thread to push all 10 updates before draining.
-        app.pump_until(&ctx, |app| app.events.iter().any(|e| e == "latest:10"));
-        assert!(
-            app.events.len() < 10,
-            "expected coalescing, got {:?}",
-            app.events
-        );
-
-        tx.send(()).unwrap();
-        app.pump_until(&ctx, |app| app.done);
-        drain_ui_queue(&mut app, &ctx);
-
-        assert_eq!(app.events.last().map(String::as_str), Some("finished"));
+        assert_eq!(app.events, vec!["prepare", "finish:2:expected=2"]);
         assert!(!app.runner.has_active());
     }
 
@@ -973,7 +825,7 @@ mod tests {
         app.pump_until(&ctx, |app| !app.runner.has_active());
         assert!(app.events.contains(&"first".to_owned()));
         assert!(app.events.contains(&"second".to_owned()));
-        assert!(app.events.contains(&"finish:1:seen=1".to_owned()));
+        assert!(app.events.contains(&"finish:1:expected=1".to_owned()));
     }
 
     #[test]
@@ -1009,11 +861,11 @@ mod tests {
         let (old_tx, old_rx) = mpsc::channel::<()>();
         let (new_tx, new_rx) = mpsc::channel::<()>();
 
-        handle.post_coalesced(UiPriority::Low, UiKey::Static("key"), move |app, _| {
+        handle.post_coalesced(UiPriority::Low, "key", move |app, _| {
             app.events.push("old".into());
             let _ = old_tx.send(());
         });
-        handle.post_coalesced(UiPriority::Low, UiKey::Static("key"), move |app, _| {
+        handle.post_coalesced(UiPriority::Low, "key", move |app, _| {
             app.events.push("new".into());
             let _ = new_tx.send(());
         });
@@ -1099,7 +951,6 @@ mod tests {
     impl BackgroundTask<ResourceApp> for GatedTask {
         type Input = Option<mpsc::Receiver<()>>;
         type State = &'static str;
-        type Progress = ();
         type Output = ();
 
         fn status(&self) -> &'static str {
@@ -1127,7 +978,7 @@ mod tests {
             Some((self.gate, self.label))
         }
 
-        fn run(gate: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
+        fn run(gate: Self::Input) -> Self::Output {
             if let Some(rx) = gate {
                 let _ = rx.recv_timeout(Duration::from_secs(2));
             }
@@ -1205,8 +1056,9 @@ mod tests {
 
         assert_eq!(app.events, vec!["start:file1", "start:remote"]);
         assert!(app.runner.has_important());
-        assert!(app.runner.has_pending_exact(&[TestResource::File(2)]));
-        assert!(!app.runner.has_pending_exact(&[TestResource::File(1)]));
+        assert!(app.runner.has_exact_resources(&[TestResource::File(2)]));
+        assert!(app.runner.has_exact_resources(&[TestResource::File(1)]));
+        assert!(!app.runner.has_exact_resources(&[TestResource::Dir]));
         assert_eq!(
             app.runner.statuses(),
             vec![

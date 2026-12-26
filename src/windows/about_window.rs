@@ -5,9 +5,12 @@ use crate::ui::theme::{self, Palette};
 const REPOSITORY: &str = "https://github.com/Nirklav/rust_notepad";
 const LICENSE: &str = "https://github.com/Nirklav/rust_notepad/blob/master/License.md";
 
-pub fn show(ctx: &egui::Context) -> bool {
+pub fn show(ctx: &egui::Context, covered: bool) -> bool {
     let mut closed = false;
     let modal_resp = egui::Modal::new(egui::Id::unique("about_modal")).show(ctx, |ui| {
+        if covered {
+            ui.disable();
+        }
         let palette = Palette::for_visuals(ui.visuals());
         ui.set_width(360.0);
 
@@ -55,5 +58,5 @@ pub fn show(ctx: &egui::Context) -> bool {
         });
     });
 
-    modal_resp.should_close() || closed
+    !covered && (modal_resp.should_close() || closed)
 }

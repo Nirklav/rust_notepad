@@ -2,11 +2,8 @@ use eframe::egui;
 
 use crate::app::{editor, NotepadApp};
 use crate::error::AppError;
-use crate::state::{
-    tab::{Tab, TabActivity},
-    tab_content::TabContent,
-};
-use crate::tasks::{BackgroundTask, ProgressReporter, TaskError};
+use crate::state::{tab::Tab, tab_content::TabContent};
+use crate::tasks::{BackgroundTask, TaskError};
 
 use super::AppResource;
 
@@ -23,7 +20,6 @@ impl LockTabTask {
 impl BackgroundTask<NotepadApp> for LockTabTask {
     type Input = Tab;
     type State = u64;
-    type Progress = ();
     type Output = Result<Tab, AppError>;
 
     fn name(&self) -> &'static str {
@@ -47,18 +43,17 @@ impl BackgroundTask<NotepadApp> for LockTabTask {
         app: &mut NotepadApp,
         _ctx: &egui::Context,
     ) -> Option<(Self::Input, Self::State)> {
-        if app.exit_planned || !app.state.tabs.is_idle() {
+        if app.editing_blocked() {
             return None;
         }
-        let tab = app.state.tabs.try_get_mut(self.key)?;
-        if tab.is_busy() || !matches!(tab.content, TabContent::Opened { .. }) {
+        let tab = app.state.tabs.try_get(self.key)?;
+        if !matches!(tab.content, TabContent::Opened { .. }) {
             return None;
         }
-        tab.set_activity(TabActivity::Locking);
         Some((tab.clone(), self.key))
     }
 
-    fn run(mut tab: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
+    fn run(mut tab: Self::Input) -> Self::Output {
         tab.lock().map(|()| tab)
     }
 
@@ -68,9 +63,6 @@ impl BackgroundTask<NotepadApp> for LockTabTask {
         ctx: &egui::Context,
         result: Result<Self::Output, TaskError>,
     ) {
-        if let Some(tab) = app.state.tabs.try_get_mut(key) {
-            tab.set_activity(TabActivity::Idle);
-        }
         match result {
             Ok(Ok(locked_tab)) => {
                 if let Some(tab) = app.state.tabs.try_get_mut(key) {
@@ -81,12 +73,12 @@ impl BackgroundTask<NotepadApp> for LockTabTask {
                 app.set_notice("Note locked");
             }
             Ok(Err(error)) => {
-                if !app.exit_planned {
+                if !app.is_exiting() {
                     app.show_error(format!("Could not lock note: {error}"));
                 }
             }
             Err(error) => {
-                if !app.exit_planned {
+                if !app.is_exiting() {
                     let error = AppError::from(error);
                     app.show_error(format!("Could not lock note: {error}"));
                 }

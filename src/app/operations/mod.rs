@@ -11,11 +11,10 @@ use crate::state::config::Config;
 use crate::tasks::{spawn_task, BackgroundTask};
 use crate::windows::dialogs::{ConfirmDialog, ConfirmKind};
 
-use super::NotepadApp;
+use super::{AppMode, NotepadApp};
 
-pub(super) use backup::BackupTask;
 pub(super) use lock_tab::LockTabTask;
-pub(super) use restore::RestoreBackupTask;
+pub(super) use restore::DownloadBackupTask;
 pub(super) use save::SaveNotesTask;
 pub(super) use unlock_tab::UnlockTabTask;
 
@@ -37,23 +36,23 @@ impl NotepadApp {
         resources
     }
 
-    pub(super) fn backup_resources(&self) -> Vec<AppResource> {
-        let mut resources = self.all_notes_resources();
-        resources.push(AppResource::RemoteBackup);
-        resources
+    pub(super) fn is_exiting(&self) -> bool {
+        matches!(self.mode, AppMode::Exiting { .. } | AppMode::ForceExiting)
     }
 
     pub(super) fn editing_blocked(&self) -> bool {
-        self.exit_planned || self.state.tabs.is_restoring()
+        matches!(
+            self.mode,
+            AppMode::Restoring | AppMode::Exiting { .. } | AppMode::ForceExiting
+        )
     }
 
     pub(super) fn notes_dir_busy(&self) -> bool {
-        !self.state.tabs.is_idle() || self.tasks.is_resource_busy(&AppResource::NotesDir)
+        self.tasks.is_resource_busy(&AppResource::NotesDir)
     }
 
     pub(super) fn is_tab_busy(&self, key: u64) -> bool {
-        self.state.tabs.try_get(key).is_some_and(|tab| tab.is_busy())
-            || self.tasks.has_pending_exact(&[AppResource::Tab(key)])
+        self.tasks.has_exact_resources(&[AppResource::Tab(key)])
     }
 
     pub(super) fn has_exit_confirm(&self) -> bool {
@@ -67,7 +66,7 @@ impl NotepadApp {
     }
 
     pub(super) fn can_exit_now(&self) -> bool {
-        self.exit_planned && !self.tasks.has_important() && !self.has_exit_confirm()
+        self.is_exiting() && !self.tasks.has_important() && !self.has_exit_confirm()
     }
 
     pub(super) fn try_finish_exit(&self, ctx: &egui::Context) {
@@ -78,60 +77,72 @@ impl NotepadApp {
 
     pub(super) fn request_save(&mut self, ctx: &egui::Context) {
         if !self.editing_blocked() {
-            self.restore_rollback_failed = false;
+            if self.mode == AppMode::RecoveryRequired {
+                self.mode = AppMode::Normal;
+            }
             let notes = self.all_notes_resources();
             self.spawn(ctx, SaveNotesTask::auto(notes));
-            if self.state.config.auto_backup {
-                let backup = self.backup_resources();
-                self.spawn(ctx, BackupTask::auto(backup));
-            }
         }
     }
 
     pub(super) fn request_backup(&mut self, ctx: &egui::Context, config: Config) {
-        if !self.exit_planned {
-            self.restore_rollback_failed = false;
+        if !self.editing_blocked() {
+            if self.mode == AppMode::RecoveryRequired {
+                self.mode = AppMode::Normal;
+            }
             let notes = self.all_notes_resources();
-            let backup = self.backup_resources();
-            self.spawn(ctx, SaveNotesTask::manual(notes));
-            self.spawn(ctx, BackupTask::custom(config, backup));
+            self.spawn(ctx, SaveNotesTask::manual_with_backup(notes, config));
         }
     }
 
     pub(super) fn request_restore(&mut self, ctx: &egui::Context, config: Config) {
-        if !self.exit_planned {
-            let backup = self.backup_resources();
-            self.spawn(ctx, RestoreBackupTask::new(config, backup));
+        if !self.editing_blocked() {
+            self.mode = AppMode::Restoring;
+            self.spawn(ctx, DownloadBackupTask::new(config));
         }
     }
 
     pub(super) fn request_exit(&mut self, ctx: &egui::Context) {
-        if self.exit_planned {
-            return;
-        }
+        match self.mode {
+            AppMode::Exiting { .. } | AppMode::ForceExiting => (),
+            AppMode::RecoveryRequired => {
+                self.mode = AppMode::Exiting {
+                    recovery_required: true,
+                };
+                self.modal = None;
+                self.info_messages.clear();
+                self.confirm_dialog = Some(ConfirmDialog {
+                    title: "Exit Notepad",
+                    message: "A previous backup restore failed to roll back cleanly. Exiting without saving preserves the recovery folder so you can restore your notes manually.".to_owned(),
+                    action_label: "Exit without saving",
+                    destructive: true,
+                    kind: ConfirmKind::Exit { save_failed: true },
+                });
+            }
+            AppMode::Normal | AppMode::Restoring => {
+                self.mode = AppMode::Exiting {
+                    recovery_required: false,
+                };
+                self.modal = None;
+                self.confirm_dialog = None;
+                self.info_messages.clear();
 
-        self.exit_planned = true;
-        self.restore_rollback_failed = false;
-        self.modal = None;
-        self.confirm_dialog = None;
-        self.info_messages.clear();
-
-        let notes = self.all_notes_resources();
-        self.spawn(ctx, SaveNotesTask::auto(notes));
-        if self.state.config.auto_backup {
-            let backup = self.backup_resources();
-            self.spawn(ctx, BackupTask::auto(backup));
+                let notes = self.all_notes_resources();
+                self.spawn(ctx, SaveNotesTask::auto(notes));
+            }
         }
     }
 
     pub(super) fn request_local_save_for_exit(&mut self, ctx: &egui::Context) {
-        self.restore_rollback_failed = false;
         let notes = self.all_notes_resources();
         self.spawn(ctx, SaveNotesTask::manual(notes));
     }
 
     fn fail(&mut self, message: String, saving: bool) {
-        if !self.exit_planned {
+        if self.mode == AppMode::ForceExiting {
+            return;
+        }
+        if !self.is_exiting() {
             self.show_error(message);
             return;
         }
@@ -165,7 +176,7 @@ impl NotepadApp {
     }
 
     fn backup_failed(&mut self, error: AppError) {
-        let message = if self.exit_planned {
+        let message = if self.is_exiting() {
             format!("Google Drive backup failed. {error}")
         } else {
             format!("The requested notes were saved locally. Google Drive backup failed. {error}")

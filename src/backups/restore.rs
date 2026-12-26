@@ -12,6 +12,41 @@ use crate::state::tab_content::TabContent;
 use crate::state::{is_link, is_note_filename, is_regular_file, preserve_permissions};
 use crate::AppError;
 
+const RESTORE_DIR_PREFIX: &str = ".notepad-restore-";
+
+pub(crate) fn cleanup_abandoned_restores(folder: &Path) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(RESTORE_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || is_link(&meta) {
+            continue;
+        }
+        let previous = path.join("previous");
+        let safe_to_remove = match fs::symlink_metadata(&previous) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Ok(prev_meta) if prev_meta.is_dir() && !is_link(&prev_meta) => {
+                fs::read_dir(&previous).is_ok_and(|mut it| it.next().is_none())
+            }
+            _ => false,
+        };
+        if safe_to_remove {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 fn restore_directory(folder: &Path) -> Result<PathBuf, AppError> {
     let metadata = fs::symlink_metadata(folder)?;
     if !metadata.is_dir() || is_link(&metadata) {
@@ -27,7 +62,7 @@ pub(super) fn prepare(
     download: impl FnOnce(&Path) -> Result<(), AppError>,
 ) -> Result<PreparedRestore, AppError> {
     let folder = restore_directory(folder)?;
-    let path = folder.join(format!(".notepad-restore-{}", Uuid::new_v4()));
+    let path = folder.join(format!("{RESTORE_DIR_PREFIX}{}", Uuid::new_v4()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -625,5 +660,26 @@ mod tests {
         );
         assert_eq!(dir.read("local.txt"), "local");
         assert!(!dir.docs.join("new.txt").exists());
+    }
+
+    #[test]
+    fn cleanup_abandoned_restores_removes_incomplete_and_keeps_recovery_dirs() {
+        let dir = TestDir::new(&[]);
+        let abandoned_no_prev = dir.docs.join(".notepad-restore-abandoned-1");
+        fs::create_dir_all(abandoned_no_prev.join("incoming")).unwrap();
+        fs::write(abandoned_no_prev.join("backup.zip"), b"zip").unwrap();
+
+        let abandoned_empty_prev = dir.docs.join(".notepad-restore-abandoned-2");
+        fs::create_dir_all(abandoned_empty_prev.join("previous")).unwrap();
+
+        let recovery = dir.docs.join(".notepad-restore-recovery");
+        fs::create_dir_all(recovery.join("previous")).unwrap();
+        fs::write(recovery.join("previous").join("note.txt"), b"saved original").unwrap();
+
+        cleanup_abandoned_restores(&dir.docs);
+
+        assert!(!abandoned_no_prev.exists());
+        assert!(!abandoned_empty_prev.exists());
+        assert!(recovery.join("previous").join("note.txt").exists());
     }
 }

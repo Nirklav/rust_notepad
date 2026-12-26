@@ -148,7 +148,7 @@ impl NotepadApp {
                                                 .id_salt(("note_password", key))
                                                 .password(true)
                                                 .hint_text("Enter password")
-                                                .interactive(!tab_blocked)
+                                                .interactive(!tab_blocked && !has_modal)
                                                 .desired_width(f32::INFINITY),
                                         );
                                         password_text::clear_edit_undoer(&ctx, response.id);

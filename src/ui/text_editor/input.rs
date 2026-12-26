@@ -3,6 +3,7 @@ use zeroize::Zeroizing;
 
 use crate::state::note_text::NoteText;
 
+use super::layout::VisualCursor;
 use super::state::EditorState;
 use super::undo::EditKind;
 
@@ -219,6 +220,7 @@ pub fn handle_events(
                         let start_pos = if !modifiers.shift {
                             if let Some(range) = state.selection() {
                                 state.anchor = None;
+                                state.preferred_x = None;
                                 state.prefer_next_row = true;
                                 range.start
                             } else {
@@ -231,8 +233,7 @@ pub fn handle_events(
                         let (target, prefer_next_row) = state.layout_cache.move_vertical(
                             ui,
                             doc,
-                            start_pos,
-                            state.prefer_next_row,
+                            VisualCursor::new(start_pos, state.prefer_next_row),
                             -1,
                             &mut pref,
                             ctx_info.row_height,
@@ -248,6 +249,7 @@ pub fn handle_events(
                         let start_pos = if !modifiers.shift {
                             if let Some(range) = state.selection() {
                                 state.anchor = None;
+                                state.preferred_x = None;
                                 state.prefer_next_row = false;
                                 range.end
                             } else {
@@ -260,8 +262,7 @@ pub fn handle_events(
                         let (target, prefer_next_row) = state.layout_cache.move_vertical(
                             ui,
                             doc,
-                            start_pos,
-                            state.prefer_next_row,
+                            VisualCursor::new(start_pos, state.prefer_next_row),
                             1,
                             &mut pref,
                             ctx_info.row_height,
@@ -278,8 +279,7 @@ pub fn handle_events(
                         let (target, prefer_next_row) = state.layout_cache.move_vertical(
                             ui,
                             doc,
-                            state.cursor,
-                            state.prefer_next_row,
+                            VisualCursor::new(state.cursor, state.prefer_next_row),
                             -ctx_info.page_rows,
                             &mut pref,
                             ctx_info.row_height,
@@ -296,8 +296,7 @@ pub fn handle_events(
                         let (target, prefer_next_row) = state.layout_cache.move_vertical(
                             ui,
                             doc,
-                            state.cursor,
-                            state.prefer_next_row,
+                            VisualCursor::new(state.cursor, state.prefer_next_row),
                             ctx_info.page_rows,
                             &mut pref,
                             ctx_info.row_height,

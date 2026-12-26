@@ -7,7 +7,7 @@ use crate::windows::{
     new_file_window::NewFileAction,
 };
 
-use super::{operations::AppResource, ModalWindow, NotepadApp};
+use super::{operations::AppResource, AppMode, ModalWindow, NotepadApp};
 
 impl NotepadApp {
     pub(super) fn request_remove_tab(&mut self, key: u64) {
@@ -32,10 +32,17 @@ impl NotepadApp {
             || notes_dir_busy
             || self.tasks.is_resource_busy(&AppResource::RemoteBackup);
 
+        let has_overlay = !self.info_messages.is_empty() || self.confirm_dialog.is_some();
+
         if let Some(modal) = &mut self.modal {
             match modal {
                 ModalWindow::NewFile(window) => {
-                    match window.show(ctx, &self.state, editing_blocked || notes_dir_busy) {
+                    match window.show(
+                        ctx,
+                        &self.state,
+                        editing_blocked || notes_dir_busy,
+                        has_overlay,
+                    ) {
                         NewFileAction::None => (),
                         NewFileAction::Close => self.modal = None,
                         NewFileAction::Create { name, password } => {
@@ -51,39 +58,41 @@ impl NotepadApp {
                         }
                     }
                 }
-                ModalWindow::Backup(window) => match window.show(ctx, &statuses, backup_busy) {
-                    BackupAction::None => (),
-                    BackupAction::Close => self.modal = None,
-                    BackupAction::MakeBackup(config) => {
-                        if !backup_busy {
-                            self.request_backup(ctx, config);
+                ModalWindow::Backup(window) => {
+                    match window.show(ctx, &statuses, backup_busy, has_overlay) {
+                        BackupAction::None => (),
+                        BackupAction::Close => self.modal = None,
+                        BackupAction::MakeBackup(config) => {
+                            if !backup_busy {
+                                self.request_backup(ctx, config);
+                            }
+                        }
+                        BackupAction::RestoreBackup(config) => {
+                            if !backup_busy {
+                                self.confirm_dialog = Some(ConfirmDialog {
+                                    title: "Restore backup",
+                                    message: "Restore notes from Google Drive? Matching local notes will be replaced with the backup versions.".to_owned(),
+                                    action_label: "Restore",
+                                    destructive: true,
+                                    kind: ConfirmKind::RestoreBackup(config),
+                                });
+                            }
+                        }
+                        BackupAction::SaveConfig(config) => {
+                            self.modal = None;
+                            self.state.config.auto_backup = config.auto_backup;
+                            self.state.config.backup_folder = config.backup_folder;
+                            self.state.config.backup_file = config.backup_file;
+                            if let Err(error) = self.state.config.save() {
+                                self.show_error(format!("Cannot save configs: {error}"));
+                            } else {
+                                self.set_notice("Backup settings saved");
+                            }
                         }
                     }
-                    BackupAction::RestoreBackup(config) => {
-                        if !backup_busy {
-                            self.confirm_dialog = Some(ConfirmDialog {
-                                title: "Restore backup",
-                                message: "Restore notes from Google Drive? Matching local notes will be replaced with the backup versions.".to_owned(),
-                                action_label: "Restore",
-                                destructive: true,
-                                kind: ConfirmKind::RestoreBackup(config),
-                            });
-                        }
-                    }
-                    BackupAction::SaveConfig(config) => {
-                        self.modal = None;
-                        self.state.config.auto_backup = config.auto_backup;
-                        self.state.config.backup_folder = config.backup_folder;
-                        self.state.config.backup_file = config.backup_file;
-                        if let Err(error) = self.state.config.save() {
-                            self.show_error(format!("Cannot save configs: {error}"));
-                        } else {
-                            self.set_notice("Backup settings saved");
-                        }
-                    }
-                },
+                }
                 ModalWindow::About => {
-                    if about_window::show(ctx) {
+                    if about_window::show(ctx, has_overlay) {
                         self.modal = None;
                     }
                 }
@@ -111,8 +120,9 @@ impl NotepadApp {
                 }
                 ConfirmResponse::Canceled(ConfirmKind::RestoreBackup(_)) => (),
                 ConfirmResponse::Confirmed(ConfirmKind::Exit { save_failed }) => {
-                    if self.exit_planned {
+                    if self.is_exiting() {
                         if save_failed {
+                            self.mode = AppMode::ForceExiting;
                             self.try_finish_exit(ctx);
                         } else {
                             self.request_local_save_for_exit(ctx);
@@ -120,7 +130,12 @@ impl NotepadApp {
                     }
                 }
                 ConfirmResponse::Canceled(ConfirmKind::Exit { .. }) => {
-                    self.exit_planned = false;
+                    self.mode = match self.mode {
+                        AppMode::Exiting {
+                            recovery_required: true,
+                        } => AppMode::RecoveryRequired,
+                        _ => AppMode::Normal,
+                    };
                 }
             }
         }

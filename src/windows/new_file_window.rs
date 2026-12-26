@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::egui;
+use zeroize::Zeroizing;
 
 use crate::state::{self, app_state::AppState};
 use crate::ui::{
@@ -33,7 +34,7 @@ pub enum NewFileAction {
     None,
     Create {
         name: String,
-        password: Option<String>,
+        password: Option<Zeroizing<String>>,
     },
     Close,
 }
@@ -80,12 +81,21 @@ impl NewFileWindow {
         Ok(())
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, state: &AppState, disabled: bool) -> NewFileAction {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        state: &AppState,
+        disabled: bool,
+        covered: bool,
+    ) -> NewFileAction {
         let mut action = NewFileAction::None;
         let mut canceled = false;
         let seq = self.open_seq;
 
         let modal_resp = egui::Modal::new(egui::Id::unique("new_file_modal")).show(ctx, |ui| {
+            if covered {
+                ui.disable();
+            }
             let palette = Palette::for_visuals(ui.visuals());
             ui.set_width(370.0);
 
@@ -204,13 +214,15 @@ impl NewFileWindow {
                         canceled = true;
                     }
 
-                    if !disabled && (create_clicked || submitted) {
+                    if !covered && !disabled && (create_clicked || submitted) {
                         match self.validate(state) {
                             Ok(()) => {
                                 let name = self.name.trim().to_owned();
                                 let password = match self.tab {
                                     NewFileTab::Clear => None,
-                                    NewFileTab::Protected => Some(self.password.value().to_owned()),
+                                    NewFileTab::Protected => {
+                                        Some(Zeroizing::new(self.password.value().to_owned()))
+                                    }
                                 };
                                 action = NewFileAction::Create { name, password };
                             }
@@ -221,7 +233,7 @@ impl NewFileWindow {
             });
         });
 
-        if modal_resp.should_close() || canceled {
+        if !covered && (modal_resp.should_close() || canceled) {
             return NewFileAction::Close;
         }
 

@@ -2,11 +2,8 @@ use eframe::egui;
 
 use crate::app::{editor, NotepadApp};
 use crate::error::AppError;
-use crate::state::{
-    tab::{Tab, TabActivity},
-    tab_content::TabContent,
-};
-use crate::tasks::{BackgroundTask, ProgressReporter, TaskError};
+use crate::state::{tab::Tab, tab_content::TabContent};
+use crate::tasks::{BackgroundTask, TaskError};
 
 use super::AppResource;
 
@@ -23,7 +20,6 @@ impl UnlockTabTask {
 impl BackgroundTask<NotepadApp> for UnlockTabTask {
     type Input = Tab;
     type State = u64;
-    type Progress = ();
     type Output = Result<Tab, AppError>;
 
     fn name(&self) -> &'static str {
@@ -47,18 +43,17 @@ impl BackgroundTask<NotepadApp> for UnlockTabTask {
         app: &mut NotepadApp,
         _ctx: &egui::Context,
     ) -> Option<(Self::Input, Self::State)> {
-        if app.exit_planned || !app.state.tabs.is_idle() {
+        if app.editing_blocked() {
             return None;
         }
-        let tab = app.state.tabs.try_get_mut(self.key)?;
-        if tab.is_busy() || !matches!(tab.content, TabContent::Closed { .. }) {
+        let tab = app.state.tabs.try_get(self.key)?;
+        if !matches!(tab.content, TabContent::Closed { .. }) {
             return None;
         }
-        tab.set_activity(TabActivity::Unlocking);
         Some((tab.clone(), self.key))
     }
 
-    fn run(mut tab: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
+    fn run(mut tab: Self::Input) -> Self::Output {
         tab.open().map(|()| tab)
     }
 
@@ -68,9 +63,6 @@ impl BackgroundTask<NotepadApp> for UnlockTabTask {
         ctx: &egui::Context,
         result: Result<Self::Output, TaskError>,
     ) {
-        if let Some(tab) = app.state.tabs.try_get_mut(key) {
-            tab.set_activity(TabActivity::Idle);
-        }
         match result {
             Ok(Ok(unlocked_tab)) => {
                 if let Some(tab) = app.state.tabs.try_get_mut(key) {
@@ -80,7 +72,7 @@ impl BackgroundTask<NotepadApp> for UnlockTabTask {
                 editor::clear_last_focused_closed_tab(ctx, key);
             }
             Ok(Err(error)) => {
-                if !app.exit_planned {
+                if !app.is_exiting() {
                     if let Some(tab) = app.state.tabs.try_get_mut(key) {
                         if let TabContent::Closed {
                             error: tab_error, ..
@@ -93,7 +85,7 @@ impl BackgroundTask<NotepadApp> for UnlockTabTask {
                 }
             }
             Err(error) => {
-                if !app.exit_planned {
+                if !app.is_exiting() {
                     if let Some(tab) = app.state.tabs.try_get_mut(key) {
                         if let TabContent::Closed {
                             error: tab_error, ..

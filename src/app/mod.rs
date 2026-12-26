@@ -27,6 +27,15 @@ const MIN_FONT_SIZE: f32 = 11.0;
 const MAX_FONT_SIZE: f32 = 28.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(3);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum AppMode {
+    Normal,
+    Restoring,
+    RecoveryRequired,
+    Exiting { recovery_required: bool },
+    ForceExiting,
+}
+
 enum ModalWindow {
     NewFile(NewFileWindow),
     Backup(BackupWindow),
@@ -36,9 +45,7 @@ enum ModalWindow {
 pub struct NotepadApp {
     state: AppState,
     tasks: TaskRunner<Self, AppResource>,
-    exit_planned: bool,
-    last_save_failed: bool,
-    restore_rollback_failed: bool,
+    mode: AppMode,
     editors: HashMap<u64, EditorState>,
     active_tab: Option<u64>,
     status_notice: Option<(String, Instant)>,
@@ -59,9 +66,7 @@ impl NotepadApp {
         Self {
             state,
             tasks: TaskRunner::new(ui_queue),
-            exit_planned: false,
-            last_save_failed: false,
-            restore_rollback_failed: false,
+            mode: AppMode::Normal,
             editors: HashMap::new(),
             active_tab,
             status_notice: None,
@@ -144,8 +149,14 @@ impl HasTaskRunner for NotepadApp {
 impl IpcTarget for NotepadApp {
     fn show_window(&mut self, ctx: &egui::Context, acknowledge: mpsc::Sender<()>) {
         if !self.can_exit_now() {
-            if self.exit_planned && !self.has_exit_confirm() {
-                self.exit_planned = false;
+            if matches!(
+                self.mode,
+                AppMode::Exiting {
+                    recovery_required: false
+                }
+            ) && !self.has_exit_confirm()
+            {
+                self.mode = AppMode::Normal;
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));

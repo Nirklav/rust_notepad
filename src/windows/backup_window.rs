@@ -47,6 +47,7 @@ impl BackupWindow {
         ctx: &egui::Context,
         statuses: &[TaskStatus],
         busy: bool,
+        covered: bool,
     ) -> BackupAction {
         let draft = &mut self.draft;
         let mut validation_error = self.validation_error;
@@ -54,6 +55,9 @@ impl BackupWindow {
         let mut canceled = false;
 
         let modal_resp = egui::Modal::new(egui::Id::unique("backup_modal")).show(ctx, |ui| {
+            if covered {
+                ui.disable();
+            }
             let palette = Palette::for_visuals(ui.visuals());
             ui.set_width(410.0);
 
@@ -205,7 +209,7 @@ impl BackupWindow {
 
         self.validation_error = validation_error;
 
-        if modal_resp.should_close() || canceled {
+        if !covered && (modal_resp.should_close() || canceled) {
             return BackupAction::Close;
         }
         action

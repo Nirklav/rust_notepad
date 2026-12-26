@@ -12,6 +12,21 @@ struct CachedLine {
     last_used_frame: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct VisualCursor {
+    pub pos: Position,
+    pub prefer_next_row: bool,
+}
+
+impl VisualCursor {
+    pub const fn new(pos: Position, prefer_next_row: bool) -> Self {
+        Self {
+            pos,
+            prefer_next_row,
+        }
+    }
+}
+
 pub struct LineLayoutCache {
     entries: HashMap<usize, CachedLine>,
     font_size: f32,
@@ -366,12 +381,13 @@ impl LineLayoutCache {
         &mut self,
         ui: &egui::Ui,
         doc: &NoteText,
-        pos: Position,
-        prefer_next_row: bool,
+        cursor: VisualCursor,
         delta_rows: isize,
         preferred_x: &mut Option<f32>,
         row_height: f32,
     ) -> (Position, bool) {
+        let pos = cursor.pos;
+        let prefer_next_row = cursor.prefer_next_row;
         if delta_rows == 0 {
             return (pos, prefer_next_row);
         }

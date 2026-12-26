@@ -3,9 +3,9 @@ use std::sync::mpsc;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-use crate::tasks::{UiHandle, UiKey, UiPriority};
+use crate::tasks::{UiHandle, UiPriority};
 
-const SHOW_WINDOW_KEY: UiKey = UiKey::Static("ipc.show_window");
+const SHOW_WINDOW_KEY: &str = "ipc.show_window";
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum IpcCommand {
