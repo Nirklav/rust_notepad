@@ -1,77 +1,107 @@
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::mpsc;
 
 use eframe::egui;
 use serde::{Deserialize, Serialize};
+
+use crate::tasks::{UiHandle, UiKey, UiPriority};
+
+const SHOW_WINDOW_KEY: UiKey = UiKey::Static("ipc.show_window");
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum IpcCommand {
     ShowWindow,
 }
 
+pub trait IpcTarget: 'static {
+    fn show_window(&mut self, ctx: &egui::Context, acknowledge: mpsc::Sender<()>);
+}
+
 impl IpcCommand {
-    pub fn execute(self, activation: &WindowActivation, acknowledge: mpsc::Sender<()>) {
+    pub fn execute<A: IpcTarget>(self, ui: &UiHandle<A>, acknowledge: mpsc::Sender<()>) {
         match self {
-            IpcCommand::ShowWindow => activation.request(acknowledge),
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct WindowActivation {
-    pending: Arc<Mutex<Option<mpsc::Sender<()>>>>,
-    egui_ctx: Arc<Mutex<Option<egui::Context>>>,
-}
-
-impl WindowActivation {
-    pub fn attach(&self, ctx: egui::Context) {
-        if let Ok(mut slot) = self.egui_ctx.lock() {
-            *slot = Some(ctx.clone());
-        }
-        if self.has_pending() {
-            ctx.request_repaint();
-        }
-    }
-
-    fn request(&self, acknowledge: mpsc::Sender<()>) {
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.replace(acknowledge);
-        }
-        if let Ok(slot) = self.egui_ctx.lock() {
-            if let Some(ctx) = slot.as_ref() {
-                ctx.request_repaint();
+            IpcCommand::ShowWindow => {
+                ui.post_coalesced(UiPriority::Low, SHOW_WINDOW_KEY, move |app, ctx| {
+                    app.show_window(ctx, acknowledge);
+                });
             }
         }
-    }
-
-    pub fn has_pending(&self) -> bool {
-        self.pending.lock().is_ok_and(|pending| pending.is_some())
-    }
-
-    pub fn take_pending(&self) -> Option<mpsc::Sender<()>> {
-        self.pending.lock().ok()?.take()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::{drain_ui_queue, ui_channel, HasTaskRunner, TaskRunner};
+
+    struct TestTarget {
+        runner: TaskRunner<Self>,
+        activations: usize,
+        exiting: bool,
+    }
+
+    impl HasTaskRunner for TestTarget {
+        fn task_runner_mut(&mut self) -> &mut TaskRunner<Self> {
+            &mut self.runner
+        }
+    }
+
+    impl IpcTarget for TestTarget {
+        fn show_window(&mut self, _ctx: &egui::Context, acknowledge: mpsc::Sender<()>) {
+            if !self.exiting {
+                self.activations += 1;
+                let _ = acknowledge.send(());
+            }
+        }
+    }
 
     #[test]
     fn activation_survives_until_the_main_window_is_attached() {
-        let activation = WindowActivation::default();
-        let startup = activation.clone();
+        let (handle, queue) = ui_channel::<TestTarget>();
+        let mut target = TestTarget {
+            runner: TaskRunner::new(queue),
+            activations: 0,
+            exiting: false,
+        };
 
         let (old, expired) = mpsc::channel();
-        IpcCommand::ShowWindow.execute(&activation, old);
+        IpcCommand::ShowWindow.execute(&handle, old);
 
         let (acknowledge, acknowledged) = mpsc::channel();
-        IpcCommand::ShowWindow.execute(&activation, acknowledge);
+        IpcCommand::ShowWindow.execute(&handle, acknowledge);
 
-        assert!(startup.has_pending());
         assert_eq!(expired.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert_eq!(acknowledged.try_recv(), Err(mpsc::TryRecvError::Empty));
-        startup.take_pending().unwrap().send(()).unwrap();
+
+        let ctx = egui::Context::default();
+        handle.attach(ctx.clone());
+        drain_ui_queue(&mut target, &ctx);
+
+        assert_eq!(target.activations, 1);
         assert_eq!(acknowledged.try_recv(), Ok(()));
-        assert!(!startup.has_pending());
+    }
+
+    #[test]
+    fn show_window_runs_after_normal_priority_actions_in_same_frame() {
+        let (handle, queue) = ui_channel::<TestTarget>();
+        let mut target = TestTarget {
+            runner: TaskRunner::new(queue),
+            activations: 0,
+            exiting: false,
+        };
+
+        let (acknowledge, acknowledged) = mpsc::channel();
+        IpcCommand::ShowWindow.execute(&handle, acknowledge);
+        handle.post(|app, _| {
+            app.exiting = true;
+        });
+
+        let ctx = egui::Context::default();
+        drain_ui_queue(&mut target, &ctx);
+
+        assert_eq!(target.activations, 0);
+        assert_eq!(
+            acknowledged.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        );
     }
 }

@@ -8,7 +8,7 @@ use crate::ui::{
 };
 use crate::windows::new_file_window::NewFileWindow;
 
-use super::{ModalWindow, NotepadApp};
+use super::{operations::UnlockTabTask, ModalWindow, NotepadApp};
 
 fn last_focused_closed_tab_id() -> egui::Id {
     egui::Id::unique("last_focused_closed_tab")
@@ -197,7 +197,7 @@ impl NotepadApp {
                     }
 
                     if should_unlock {
-                        self.start_unlock(&ctx, key);
+                        self.spawn(&ctx, UnlockTabTask::new(key));
                     }
                 });
             });

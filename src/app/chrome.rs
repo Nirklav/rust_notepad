@@ -6,7 +6,7 @@ use crate::state::tab_content::TabContent;
 use crate::ui::theme::{self, Palette};
 use crate::windows::{backup_window::BackupWindow, new_file_window::NewFileWindow};
 
-use super::{DEFAULT_FONT_SIZE, Exit, ModalWindow, NotepadApp};
+use super::{operations::LockTabTask, DEFAULT_FONT_SIZE, Exit, ModalWindow, NotepadApp};
 
 impl NotepadApp {
     pub(super) fn show_menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -36,7 +36,7 @@ impl NotepadApp {
 
                         if ui
                             .add_enabled(
-                                self.worker.exit.is_none(),
+                                self.exit.is_none(),
                                 egui::Button::new("Save all").shortcut_text("Ctrl+S"),
                             )
                             .clicked()
@@ -47,7 +47,7 @@ impl NotepadApp {
 
                         if ui
                             .add_enabled(
-                                self.worker.exit != Some(Exit::Approved),
+                                self.exit != Some(Exit::Approved),
                                 egui::Button::new("Backups…"),
                             )
                             .clicked()
@@ -60,7 +60,7 @@ impl NotepadApp {
                         ui.separator();
 
                         if ui.button("Exit").clicked() {
-                            self.request_exit(&ctx, self.state.config.auto_backup);
+                            self.request_exit(&ctx);
                             ui.close();
                         }
                     });
@@ -102,7 +102,7 @@ impl NotepadApp {
 
                     if ui
                         .add_enabled(
-                            self.worker.exit != Some(Exit::Approved),
+                            self.exit != Some(Exit::Approved),
                             egui::Button::new("About").frame(false),
                         )
                         .clicked()
@@ -327,7 +327,7 @@ impl NotepadApp {
             });
 
         if let Some(key) = tab_to_lock {
-            self.lock_tab(&ctx, key);
+            self.spawn(&ctx, LockTabTask::new(key));
         }
         if let Some(key) = tab_to_remove {
             self.request_remove_tab(key);
@@ -483,7 +483,7 @@ impl NotepadApp {
 
         if lock_active {
             if let Some((key, _, _, _)) = active_meta {
-                self.lock_tab(&ctx, key);
+                self.spawn(&ctx, LockTabTask::new(key));
             }
         }
     }

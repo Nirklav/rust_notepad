@@ -7,7 +7,10 @@ use crate::windows::{
     new_file_window::NewFileAction,
 };
 
-use super::{Exit, ModalWindow, NotepadApp};
+use super::{
+    operations::{SaveNotesTask, StageRestoreTask},
+    Exit, ModalWindow, NotepadApp,
+};
 
 impl NotepadApp {
     pub(super) fn request_remove_tab(&mut self, key: u64) {
@@ -44,12 +47,10 @@ impl NotepadApp {
                     BackupAction::None => (),
                     BackupAction::Close => self.modal = None,
                     BackupAction::MakeBackup(config) => {
-                        if self.state.operation_status.is_empty() && self.worker.exit.is_none() {
-                            self.start_save_with_config(ctx, Some(config));
-                        }
+                        self.spawn(ctx, SaveNotesTask::with_backup(config));
                     }
                     BackupAction::RestoreBackup(config) => {
-                        if self.state.operation_status.is_empty() && self.worker.exit.is_none() {
+                        if self.can_start_operation() {
                             self.confirm_dialog = Some(ConfirmDialog {
                                 title: "Restore backup",
                                 message: "Restore notes from Google Drive? Matching local notes will be replaced with the backup versions.".to_owned(),
@@ -96,13 +97,11 @@ impl NotepadApp {
                 }
                 ConfirmResponse::Canceled(ConfirmKind::RemoveTab(_)) => (),
                 ConfirmResponse::Confirmed(ConfirmKind::RestoreBackup(config)) => {
-                    if self.state.operation_status.is_empty() && self.worker.exit.is_none() {
-                        self.start_restore(ctx, config);
-                    }
+                    self.spawn(ctx, StageRestoreTask::new(config));
                 }
                 ConfirmResponse::Canceled(ConfirmKind::RestoreBackup(_)) => (),
                 ConfirmResponse::Confirmed(ConfirmKind::Exit { save_failed }) => {
-                    if matches!(self.worker.exit, Some(Exit::Confirming { .. })) {
+                    if matches!(self.exit, Some(Exit::Confirming { .. })) {
                         if save_failed {
                             self.approve_exit(ctx);
                         } else {
@@ -111,8 +110,8 @@ impl NotepadApp {
                     }
                 }
                 ConfirmResponse::Canceled(ConfirmKind::Exit { .. }) => {
-                    if matches!(self.worker.exit, Some(Exit::Confirming { .. })) {
-                        self.worker.exit = None;
+                    if matches!(self.exit, Some(Exit::Confirming { .. })) {
+                        self.exit = None;
                         self.state.editing_blocked = false;
                     }
                 }

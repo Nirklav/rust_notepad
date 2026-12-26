@@ -10,6 +10,7 @@ mod hash;
 mod ipc;
 mod secure;
 mod state;
+mod tasks;
 mod ui;
 mod windows;
 
@@ -26,7 +27,7 @@ use named_lock::{NamedLock, NamedLockGuard};
 use crate::app::NotepadApp;
 use crate::backups::google_drive::GoogleDrive;
 use crate::error::AppError;
-use crate::ipc::ipc_command::{IpcCommand, WindowActivation};
+use crate::ipc::ipc_command::IpcCommand;
 use crate::ipc::Ipc;
 use crate::state::app_state::AppState;
 
@@ -38,11 +39,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Reserve the port before loading notes or creating the window.
     let listener = Ipc::bind();
-    let activation = WindowActivation::default();
-    let pending_activation = activation.clone();
+    let (ui_handle, ui_queue) = tasks::ui_channel::<NotepadApp>();
+    let ipc_ui = ui_handle.clone();
     let _ipc = match listener.and_then(|listener| {
         Ipc::start(listener, move |command, acknowledge| {
-            command.execute(&pending_activation, acknowledge);
+            command.execute(&ipc_ui, acknowledge);
         })
     }) {
         Ok(ipc) => Some(ipc),
@@ -86,8 +87,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .dark_mode
                 .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
             ui::theme::apply_theme(&cc.egui_ctx, dark_mode);
-            activation.attach(cc.egui_ctx.clone());
-            Ok(Box::new(NotepadApp::new(app_state, activation)))
+            ui_handle.attach(cc.egui_ctx.clone());
+            Ok(Box::new(NotepadApp::new(app_state, ui_queue)))
         }),
     )?;
 

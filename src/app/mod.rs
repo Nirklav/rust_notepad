@@ -1,15 +1,17 @@
 mod chrome;
 mod dialogs;
 mod editor;
-mod worker;
+mod operations;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::ipc::ipc_command::WindowActivation;
+use crate::ipc::ipc_command::IpcTarget;
 use crate::state::app_state::AppState;
+use crate::tasks::{self, HasTaskRunner, TaskRunner, UiQueue};
 use crate::ui::text_editor::EditorState;
 use crate::ui::theme;
 use crate::windows::{
@@ -18,7 +20,7 @@ use crate::windows::{
     new_file_window::NewFileWindow,
 };
 
-use worker::{Exit, Worker};
+use operations::Exit;
 
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const MIN_FONT_SIZE: f32 = 11.0;
@@ -33,8 +35,9 @@ enum ModalWindow {
 
 pub struct NotepadApp {
     state: AppState,
-    activation: WindowActivation,
-    worker: Worker,
+    tasks: TaskRunner<Self>,
+    exit: Option<Exit>,
+    queued_save: bool,
     editors: HashMap<u64, EditorState>,
     active_tab: Option<u64>,
     status_notice: Option<(String, Instant)>,
@@ -45,7 +48,7 @@ pub struct NotepadApp {
 }
 
 impl NotepadApp {
-    pub fn new(mut state: AppState, activation: WindowActivation) -> Self {
+    pub fn new(mut state: AppState, ui_queue: UiQueue<Self>) -> Self {
         let active_tab = state.tabs.keys().into_iter().next();
         state.config.font_size = if state.config.font_size.is_finite() {
             state.config.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
@@ -54,8 +57,9 @@ impl NotepadApp {
         };
         Self {
             state,
-            activation,
-            worker: Worker::new(),
+            tasks: TaskRunner::new(ui_queue),
+            exit: None,
+            queued_save: false,
             editors: HashMap::new(),
             active_tab,
             status_notice: None,
@@ -134,6 +138,23 @@ impl NotepadApp {
     }
 }
 
+impl HasTaskRunner for NotepadApp {
+    fn task_runner_mut(&mut self) -> &mut TaskRunner<Self> {
+        &mut self.tasks
+    }
+}
+
+impl IpcTarget for NotepadApp {
+    fn show_window(&mut self, ctx: &egui::Context, acknowledge: mpsc::Sender<()>) {
+        if self.exit != Some(Exit::Approved) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            let _ = acknowledge.send(());
+        }
+    }
+}
+
 impl eframe::App for NotepadApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.titlebar_synced {
@@ -141,23 +162,12 @@ impl eframe::App for NotepadApp {
             self.titlebar_synced = true;
         }
 
-        while let Ok(outcome) = self.worker.try_recv() {
-            self.finished(ctx, outcome);
-        }
-
-        if let Some(acknowledge) = self.activation.take_pending() {
-            if self.worker.exit != Some(Exit::Approved) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                let _ = acknowledge.send(());
-            }
-        }
+        tasks::drain_ui_queue(self, ctx);
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested && self.worker.exit != Some(Exit::Approved) {
+        if close_requested && self.exit != Some(Exit::Approved) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.request_exit(ctx, self.state.config.auto_backup);
+            self.request_exit(ctx);
         }
 
         ctx.input(|i| {
@@ -192,7 +202,7 @@ impl eframe::App for NotepadApp {
             {
                 self.modal = Some(ModalWindow::NewFile(NewFileWindow::new()));
             }
-            if self.worker.exit.is_none()
+            if self.exit.is_none()
                 && ctx.input_mut(|i| {
                     i.consume_shortcut(&egui::KeyboardShortcut::new(
                         egui::Modifiers::COMMAND,
