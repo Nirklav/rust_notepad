@@ -6,8 +6,6 @@ use crate::state::tabs::Tabs;
 pub struct AppState {
     pub config: Config,
     pub tabs: Tabs,
-    pub operation_status: &'static str,
-    pub editing_blocked: bool,
 }
 
 impl AppState {
@@ -15,13 +13,6 @@ impl AppState {
         Ok(AppState {
             config: Config::load()?,
             tabs: Tabs::load()?,
-            operation_status: "",
-            editing_blocked: false,
         })
-    }
-
-    pub fn add_new_tab(&mut self, name: String, password: Option<String>) -> Result<u64, AppError> {
-        self.tabs.ensure_disk_available()?;
-        self.tabs.add(name, password)
     }
 }

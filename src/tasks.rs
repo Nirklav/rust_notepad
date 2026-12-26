@@ -1,5 +1,6 @@
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
@@ -278,7 +279,7 @@ impl From<TaskError> for AppError {
     }
 }
 
-pub trait BackgroundTask<A>: Sized + 'static {
+pub trait BackgroundTask<A: HasTaskRunner>: Sized + 'static {
     type Input: Send + 'static;
     type State: 'static;
     type Progress: Send + 'static;
@@ -286,6 +287,22 @@ pub trait BackgroundTask<A>: Sized + 'static {
 
     fn name(&self) -> &'static str {
         "notepad-task"
+    }
+
+    fn status(&self) -> &'static str {
+        ""
+    }
+
+    fn important(&self) -> bool {
+        false
+    }
+
+    fn resources(&self) -> Vec<A::Resource> {
+        Vec::new()
+    }
+
+    fn dedup_key(&self) -> Option<&'static str> {
+        None
     }
 
     fn prepare(self, app: &mut A, ctx: &egui::Context) -> Option<(Self::Input, Self::State)>;
@@ -309,21 +326,50 @@ pub trait BackgroundTask<A>: Sized + 'static {
 }
 
 pub trait HasTaskRunner: Sized + 'static {
-    fn task_runner_mut(&mut self) -> &mut TaskRunner<Self>;
+    type Resource: Eq + Hash + Clone + 'static;
+
+    fn task_runner_mut(&mut self) -> &mut TaskRunner<Self, Self::Resource>;
 }
 
-pub struct TaskRunner<A> {
+struct ActiveTask<R> {
+    state: Option<Box<dyn Any>>,
+    status: &'static str,
+    important: bool,
+    resources: Vec<R>,
+}
+
+type TaskStarter<A> = Box<dyn FnOnce(&mut A, &egui::Context)>;
+
+struct PendingTask<A, R> {
+    status: &'static str,
+    important: bool,
+    resources: Vec<R>,
+    dedup_key: Option<&'static str>,
+    starter: TaskStarter<A>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TaskStatus {
+    pub label: &'static str,
+    pub queued: bool,
+}
+
+pub struct TaskRunner<A, R = ()> {
     queue: UiQueue<A>,
     next_id: u64,
-    active: HashMap<TaskId, Box<dyn Any>>,
+    active_order: Vec<TaskId>,
+    active: HashMap<TaskId, ActiveTask<R>>,
+    pending: VecDeque<PendingTask<A, R>>,
 }
 
-impl<A: 'static> TaskRunner<A> {
+impl<A: 'static, R: Eq + Hash + Clone + 'static> TaskRunner<A, R> {
     pub fn new(queue: UiQueue<A>) -> Self {
         Self {
             queue,
             next_id: 1,
+            active_order: Vec::new(),
             active: HashMap::new(),
+            pending: VecDeque::new(),
         }
     }
 
@@ -331,8 +377,53 @@ impl<A: 'static> TaskRunner<A> {
         self.queue.handle()
     }
 
+    #[cfg(test)]
     pub fn has_active(&self) -> bool {
         !self.active.is_empty()
+    }
+
+    pub fn has_important(&self) -> bool {
+        self.active.values().any(|task| task.important)
+            || self.pending.iter().any(|task| task.important)
+    }
+
+    pub fn is_resource_busy(&self, resource: &R) -> bool {
+        self.active
+            .values()
+            .any(|task| task.resources.contains(resource))
+            || self
+                .pending
+                .iter()
+                .any(|task| task.resources.contains(resource))
+    }
+
+    pub fn has_pending_exact(&self, resources: &[R]) -> bool {
+        self.pending
+            .iter()
+            .any(|task| task.resources.as_slice() == resources)
+    }
+
+    pub fn statuses(&self) -> Vec<TaskStatus> {
+        let mut out = Vec::new();
+        for id in &self.active_order {
+            if let Some(task) = self.active.get(id) {
+                if !task.status.is_empty() {
+                    out.push(TaskStatus {
+                        label: task.status,
+                        queued: false,
+                    });
+                }
+            }
+        }
+        for task in &self.pending {
+            if !task.status.is_empty() {
+                out.push(TaskStatus {
+                    label: task.status,
+                    queued: true,
+                });
+            }
+        }
+        out
     }
 
     fn take_pending(&self) -> Vec<Box<dyn UiAction<A>>> {
@@ -349,19 +440,58 @@ impl<A: 'static> TaskRunner<A> {
         }
     }
 
-    fn insert<S: 'static>(&mut self, id: TaskId, state: S) {
-        self.active.insert(id, Box::new(state));
+    fn insert<S: 'static>(
+        &mut self,
+        id: TaskId,
+        state: S,
+        status: &'static str,
+        important: bool,
+        resources: Vec<R>,
+    ) {
+        self.active_order.push(id);
+        self.active.insert(
+            id,
+            ActiveTask {
+                state: Some(Box::new(state)),
+                status,
+                important,
+                resources,
+            },
+        );
     }
 
-    fn take<S: 'static>(&mut self, id: TaskId) -> Option<S> {
-        let boxed = self.active.remove(&id)?;
-        match boxed.downcast::<S>() {
+    fn take_state<S: 'static>(&mut self, id: TaskId) -> Option<S> {
+        let state = self.active.get_mut(&id)?.state.take()?;
+        match state.downcast::<S>() {
             Ok(state) => Some(*state),
             Err(_) => {
                 debug_assert!(false, "TaskId {:?} state type mismatch", id);
                 None
             }
         }
+    }
+
+    fn restore_state<S: 'static>(&mut self, id: TaskId, state: S) {
+        if let Some(entry) = self.active.get_mut(&id) {
+            entry.state = Some(Box::new(state));
+        }
+    }
+
+    fn take<S: 'static>(&mut self, id: TaskId) -> Option<S> {
+        let entry = self.active.remove(&id)?;
+        self.active_order.retain(|&active_id| active_id != id);
+        let state = entry.state?;
+        match state.downcast::<S>() {
+            Ok(state) => Some(*state),
+            Err(_) => {
+                debug_assert!(false, "TaskId {:?} state type mismatch", id);
+                None
+            }
+        }
+    }
+
+    fn can_start_now(&self, resources: &[R]) -> bool {
+        resources.iter().all(|res| !self.is_resource_busy(res))
     }
 }
 
@@ -372,12 +502,15 @@ pub fn drain_ui_queue<A: HasTaskRunner>(app: &mut A, ctx: &egui::Context) {
     }
 }
 
-pub fn spawn_task<A, T>(app: &mut A, ctx: &egui::Context, task: T) -> bool
+fn start_task_now<A, T>(app: &mut A, ctx: &egui::Context, task: T) -> bool
 where
     A: HasTaskRunner,
     T: BackgroundTask<A>,
 {
     let name = task.name();
+    let status = task.status();
+    let important = task.important();
+    let resources = task.resources();
     let Some((input, state)) = task.prepare(app, ctx) else {
         return false;
     };
@@ -391,9 +524,9 @@ where
     let progress = ProgressReporter {
         report_ordered: Arc::new(move |value: T::Progress| {
             ordered_ui.post(move |app: &mut A, ctx: &egui::Context| {
-                if let Some(mut state) = app.task_runner_mut().take::<T::State>(id) {
+                if let Some(mut state) = app.task_runner_mut().take_state::<T::State>(id) {
                     T::on_progress(&mut state, app, ctx, value);
-                    app.task_runner_mut().insert(id, state);
+                    app.task_runner_mut().restore_state(id, state);
                 }
             });
         }),
@@ -402,9 +535,9 @@ where
                 UiPriority::Normal,
                 UiKey::TaskProgress(id.0),
                 move |app: &mut A, ctx: &egui::Context| {
-                    if let Some(mut state) = app.task_runner_mut().take::<T::State>(id) {
+                    if let Some(mut state) = app.task_runner_mut().take_state::<T::State>(id) {
                         T::on_progress(&mut state, app, ctx, value);
-                        app.task_runner_mut().insert(id, state);
+                        app.task_runner_mut().restore_state(id, state);
                     }
                 },
             );
@@ -421,13 +554,90 @@ where
         ui.post(move |app: &mut A, ctx: &egui::Context| {
             if let Some(state) = app.task_runner_mut().take::<T::State>(id) {
                 T::finish(state, app, ctx, result);
+                pump_pending_tasks(app, ctx);
             }
         });
     });
 
     match started {
-        Ok(_) => app.task_runner_mut().insert(id, state),
-        Err(error) => T::finish(state, app, ctx, Err(TaskError::Spawn(error))),
+        Ok(_) => app
+            .task_runner_mut()
+            .insert(id, state, status, important, resources),
+        Err(error) => {
+            T::finish(state, app, ctx, Err(TaskError::Spawn(error)));
+            pump_pending_tasks(app, ctx);
+        }
+    }
+    true
+}
+
+fn pump_pending_tasks<A: HasTaskRunner>(app: &mut A, ctx: &egui::Context) {
+    loop {
+        let next_index = {
+            let runner = app.task_runner_mut();
+            let mut blocked: HashSet<&A::Resource> = runner
+                .active
+                .values()
+                .flat_map(|task| task.resources.iter())
+                .collect();
+
+            let mut found = None;
+            for (idx, pending) in runner.pending.iter().enumerate() {
+                let conflicts = pending.resources.iter().any(|res| blocked.contains(res));
+                if !conflicts {
+                    found = Some(idx);
+                    break;
+                }
+                blocked.extend(pending.resources.iter());
+            }
+            found
+        };
+
+        let Some(idx) = next_index else {
+            break;
+        };
+        let Some(pending) = app.task_runner_mut().pending.remove(idx) else {
+            break;
+        };
+        (pending.starter)(app, ctx);
+    }
+}
+
+pub fn spawn_task<A, T>(app: &mut A, ctx: &egui::Context, task: T) -> bool
+where
+    A: HasTaskRunner,
+    T: BackgroundTask<A>,
+{
+    let resources = task.resources();
+    let dedup_key = task.dedup_key();
+
+    if app.task_runner_mut().can_start_now(&resources) {
+        return start_task_now(app, ctx, task);
+    }
+
+    let pending = PendingTask {
+        status: task.status(),
+        important: task.important(),
+        resources,
+        dedup_key,
+        starter: Box::new(move |app, ctx| {
+            start_task_now(app, ctx, task);
+        }),
+    };
+
+    let runner = app.task_runner_mut();
+    let replaced = dedup_key
+        .and_then(|key| {
+            runner
+                .pending
+                .iter()
+                .position(|entry| entry.dedup_key == Some(key))
+                .and_then(|idx| runner.pending.remove(idx))
+        })
+        .is_some();
+    runner.pending.push_back(pending);
+    if replaced {
+        pump_pending_tasks(app, ctx);
     }
     true
 }
@@ -477,6 +687,8 @@ mod tests {
     }
 
     impl HasTaskRunner for TestApp {
+        type Resource = ();
+
         fn task_runner_mut(&mut self) -> &mut TaskRunner<Self> {
             &mut self.runner
         }
@@ -831,5 +1043,287 @@ mod tests {
             let _ = after_tx.send(());
         });
         assert_eq!(after_rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum TestResource {
+        Dir,
+        File(u64),
+        Remote,
+    }
+
+    struct ResourceApp {
+        runner: TaskRunner<Self, TestResource>,
+        events: Vec<String>,
+    }
+
+    impl ResourceApp {
+        fn new() -> (Self, UiHandle<Self>) {
+            let (handle, queue) = ui_channel();
+            (
+                Self {
+                    runner: TaskRunner::new(queue),
+                    events: Vec::new(),
+                },
+                handle,
+            )
+        }
+
+        fn pump_until(&mut self, ctx: &egui::Context, predicate: impl Fn(&Self) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !predicate(self) && Instant::now() < deadline {
+                drain_ui_queue(self, ctx);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(predicate(self), "condition not met before timeout");
+        }
+    }
+
+    impl HasTaskRunner for ResourceApp {
+        type Resource = TestResource;
+
+        fn task_runner_mut(&mut self) -> &mut TaskRunner<Self, Self::Resource> {
+            &mut self.runner
+        }
+    }
+
+    struct GatedTask {
+        label: &'static str,
+        status: &'static str,
+        important: bool,
+        resources: Vec<TestResource>,
+        dedup_key: Option<&'static str>,
+        gate: Option<mpsc::Receiver<()>>,
+    }
+
+    impl BackgroundTask<ResourceApp> for GatedTask {
+        type Input = Option<mpsc::Receiver<()>>;
+        type State = &'static str;
+        type Progress = ();
+        type Output = ();
+
+        fn status(&self) -> &'static str {
+            self.status
+        }
+
+        fn important(&self) -> bool {
+            self.important
+        }
+
+        fn resources(&self) -> Vec<TestResource> {
+            self.resources.clone()
+        }
+
+        fn dedup_key(&self) -> Option<&'static str> {
+            self.dedup_key
+        }
+
+        fn prepare(
+            self,
+            app: &mut ResourceApp,
+            _ctx: &egui::Context,
+        ) -> Option<(Self::Input, Self::State)> {
+            app.events.push(format!("start:{}", self.label));
+            Some((self.gate, self.label))
+        }
+
+        fn run(gate: Self::Input, _progress: &ProgressReporter<Self::Progress>) -> Self::Output {
+            if let Some(rx) = gate {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+
+        fn finish(
+            label: Self::State,
+            app: &mut ResourceApp,
+            _ctx: &egui::Context,
+            _result: Result<Self::Output, TaskError>,
+        ) {
+            app.events.push(format!("finish:{label}"));
+        }
+    }
+
+    #[test]
+    fn resource_queue_serializes_conflicting_tasks_and_runs_independent_ones_in_parallel() {
+        let (mut app, handle) = ResourceApp::new();
+        let ctx = egui::Context::default();
+        handle.attach(ctx.clone());
+
+        let (tx1, rx1) = mpsc::channel();
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "file1",
+                status: "Locking file 1",
+                important: true,
+                resources: vec![TestResource::File(1)],
+                dedup_key: None,
+                gate: Some(rx1),
+            },
+        );
+        // Composite task holding Dir + File(1) + File(2) conflicts with File(1) -> queued.
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "all",
+                status: "Saving all",
+                important: true,
+                resources: vec![TestResource::Dir, TestResource::File(1), TestResource::File(2)],
+                dedup_key: Some("save"),
+                gate: None,
+            },
+        );
+        // Independent Remote resource -> starts immediately even while `all` is queued.
+        let (tx_remote, rx_remote) = mpsc::channel();
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "remote",
+                status: "Downloading",
+                important: false,
+                resources: vec![TestResource::Remote],
+                dedup_key: None,
+                gate: Some(rx_remote),
+            },
+        );
+        // File(2) conflicts with queued `all` -> must wait behind `all` (no starvation).
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "file2",
+                status: "Locking file 2",
+                important: false,
+                resources: vec![TestResource::File(2)],
+                dedup_key: None,
+                gate: None,
+            },
+        );
+
+        assert_eq!(app.events, vec!["start:file1", "start:remote"]);
+        assert!(app.runner.has_important());
+        assert!(app.runner.has_pending_exact(&[TestResource::File(2)]));
+        assert!(!app.runner.has_pending_exact(&[TestResource::File(1)]));
+        assert_eq!(
+            app.runner.statuses(),
+            vec![
+                TaskStatus {
+                    label: "Locking file 1",
+                    queued: false,
+                },
+                TaskStatus {
+                    label: "Downloading",
+                    queued: false,
+                },
+                TaskStatus {
+                    label: "Saving all",
+                    queued: true,
+                },
+                TaskStatus {
+                    label: "Locking file 2",
+                    queued: true,
+                },
+            ]
+        );
+
+        tx1.send(()).unwrap();
+        app.pump_until(&ctx, |app| app.events.iter().any(|e| e == "finish:file2"));
+
+        // `all` must start only after `file1` finished, and `file2` only after `all` finished.
+        let pos = |event: &str| app.events.iter().position(|e| e == event).unwrap();
+        assert!(pos("finish:file1") < pos("start:all"));
+        assert!(pos("finish:all") < pos("start:file2"));
+
+        // Only `remote` (important = false) is still active.
+        assert!(app.runner.has_active());
+        assert!(!app.runner.has_important());
+
+        tx_remote.send(()).unwrap();
+        app.pump_until(&ctx, |app| !app.runner.has_active());
+    }
+
+    #[test]
+    fn dedup_key_moves_replaced_task_to_back_preserving_order() {
+        let (mut app, handle) = ResourceApp::new();
+        let ctx = egui::Context::default();
+        handle.attach(ctx.clone());
+
+        let (tx, rx) = mpsc::channel();
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "save-1",
+                status: "Saving 1",
+                important: true,
+                resources: vec![TestResource::Dir],
+                dedup_key: Some("save"),
+                gate: Some(rx),
+            },
+        );
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "backup-1",
+                status: "Backup 1",
+                important: true,
+                resources: vec![TestResource::Dir, TestResource::Remote],
+                dedup_key: Some("backup"),
+                gate: None,
+            },
+        );
+        // Second save + backup while save-1 is still running:
+        // backup-2 must replace backup-1 at the back so save-2 runs BEFORE backup-2.
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "save-2",
+                status: "Saving 2",
+                important: true,
+                resources: vec![TestResource::Dir],
+                dedup_key: Some("save"),
+                gate: None,
+            },
+        );
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "backup-2",
+                status: "Backup 2",
+                important: true,
+                resources: vec![TestResource::Dir, TestResource::Remote],
+                dedup_key: Some("backup"),
+                gate: None,
+            },
+        );
+
+        assert_eq!(
+            app.runner
+                .statuses()
+                .iter()
+                .map(|s| s.label)
+                .collect::<Vec<_>>(),
+            vec!["Saving 1", "Saving 2", "Backup 2"]
+        );
+
+        tx.send(()).unwrap();
+        app.pump_until(&ctx, |app| !app.runner.has_active());
+        assert_eq!(
+            app.events,
+            vec![
+                "start:save-1",
+                "finish:save-1",
+                "start:save-2",
+                "finish:save-2",
+                "start:backup-2",
+                "finish:backup-2",
+            ]
+        );
     }
 }

@@ -80,10 +80,9 @@ impl NewFileWindow {
         Ok(())
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, state: &AppState) -> NewFileAction {
+    pub fn show(&mut self, ctx: &egui::Context, state: &AppState, disabled: bool) -> NewFileAction {
         let mut action = NewFileAction::None;
         let mut canceled = false;
-        let disabled = state.editing_blocked || state.tabs.disk_busy();
         let seq = self.open_seq;
 
         let modal_resp = egui::Modal::new(egui::Id::unique("new_file_modal")).show(ctx, |ui| {

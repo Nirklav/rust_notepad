@@ -1,7 +1,7 @@
 use eframe::egui;
 
-use crate::state::app_state::AppState;
 use crate::state::config::Config;
+use crate::tasks::TaskStatus;
 use crate::ui::theme::{self, Palette};
 
 pub struct BackupWindow {
@@ -42,12 +42,16 @@ impl BackupWindow {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, state: &AppState) -> BackupAction {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        statuses: &[TaskStatus],
+        busy: bool,
+    ) -> BackupAction {
         let draft = &mut self.draft;
         let mut validation_error = self.validation_error;
         let mut action = BackupAction::None;
         let mut canceled = false;
-        let busy = !state.operation_status.is_empty() || state.editing_blocked;
 
         let modal_resp = egui::Modal::new(egui::Id::unique("backup_modal")).show(ctx, |ui| {
             let palette = Palette::for_visuals(ui.visuals());
@@ -104,16 +108,27 @@ impl BackupWindow {
                 }
             });
 
-            if !state.operation_status.is_empty() {
+            if !statuses.is_empty() {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        egui::RichText::new(state.operation_status)
-                            .small()
-                            .color(palette.text_muted),
-                    );
-                });
+                for status in statuses {
+                    ui.horizontal(|ui| {
+                        if status.queued {
+                            ui.add_space(ui.spacing().interact_size.y);
+                        } else {
+                            ui.spinner();
+                        }
+                        let text = if status.queued {
+                            format!("{} (queued)", status.label)
+                        } else {
+                            status.label.to_owned()
+                        };
+                        ui.label(
+                            egui::RichText::new(text)
+                                .small()
+                                .color(palette.text_muted),
+                        );
+                    });
+                }
             }
 
             ui.add_space(10.0);

@@ -7,10 +7,7 @@ use crate::windows::{
     new_file_window::NewFileAction,
 };
 
-use super::{
-    operations::{SaveNotesTask, StageRestoreTask},
-    Exit, ModalWindow, NotepadApp,
-};
+use super::{operations::AppResource, ModalWindow, NotepadApp};
 
 impl NotepadApp {
     pub(super) fn request_remove_tab(&mut self, key: u64) {
@@ -28,29 +25,42 @@ impl NotepadApp {
     }
 
     pub(super) fn show_dialogs(&mut self, ctx: &egui::Context) {
+        let editing_blocked = self.editing_blocked();
+        let notes_dir_busy = self.notes_dir_busy();
+        let statuses = self.tasks.statuses();
+        let backup_busy = editing_blocked
+            || notes_dir_busy
+            || self.tasks.is_resource_busy(&AppResource::RemoteBackup);
+
         if let Some(modal) = &mut self.modal {
             match modal {
-                ModalWindow::NewFile(window) => match window.show(ctx, &self.state) {
-                    NewFileAction::None => (),
-                    NewFileAction::Close => self.modal = None,
-                    NewFileAction::Create { name, password } => {
-                        match self.state.add_new_tab(name, password) {
-                            Ok(id) => {
-                                self.modal = None;
-                                self.active_tab = Some(id);
+                ModalWindow::NewFile(window) => {
+                    match window.show(ctx, &self.state, editing_blocked || notes_dir_busy) {
+                        NewFileAction::None => (),
+                        NewFileAction::Close => self.modal = None,
+                        NewFileAction::Create { name, password } => {
+                            if !(editing_blocked || notes_dir_busy) {
+                                match self.state.tabs.add(name, password) {
+                                    Ok(id) => {
+                                        self.modal = None;
+                                        self.active_tab = Some(id);
+                                    }
+                                    Err(error) => window.set_error(error.to_string()),
+                                }
                             }
-                            Err(error) => window.set_error(error.to_string()),
                         }
                     }
-                },
-                ModalWindow::Backup(window) => match window.show(ctx, &self.state) {
+                }
+                ModalWindow::Backup(window) => match window.show(ctx, &statuses, backup_busy) {
                     BackupAction::None => (),
                     BackupAction::Close => self.modal = None,
                     BackupAction::MakeBackup(config) => {
-                        self.spawn(ctx, SaveNotesTask::with_backup(config));
+                        if !backup_busy {
+                            self.request_backup(ctx, config);
+                        }
                     }
                     BackupAction::RestoreBackup(config) => {
-                        if self.can_start_operation() {
+                        if !backup_busy {
                             self.confirm_dialog = Some(ConfirmDialog {
                                 title: "Restore backup",
                                 message: "Restore notes from Google Drive? Matching local notes will be replaced with the backup versions.".to_owned(),
@@ -86,7 +96,7 @@ impl NotepadApp {
             match dialogs::show_confirm(ctx, &mut self.confirm_dialog) {
                 ConfirmResponse::Pending => (),
                 ConfirmResponse::Confirmed(ConfirmKind::RemoveTab(key)) => {
-                    if !self.state.editing_blocked {
+                    if !self.editing_blocked() && !self.notes_dir_busy() && !self.is_tab_busy(key) {
                         if let Err(error) = self.state.tabs.remove(key) {
                             self.show_error(error.to_string());
                         } else {
@@ -97,23 +107,20 @@ impl NotepadApp {
                 }
                 ConfirmResponse::Canceled(ConfirmKind::RemoveTab(_)) => (),
                 ConfirmResponse::Confirmed(ConfirmKind::RestoreBackup(config)) => {
-                    self.spawn(ctx, StageRestoreTask::new(config));
+                    self.request_restore(ctx, config);
                 }
                 ConfirmResponse::Canceled(ConfirmKind::RestoreBackup(_)) => (),
                 ConfirmResponse::Confirmed(ConfirmKind::Exit { save_failed }) => {
-                    if matches!(self.exit, Some(Exit::Confirming { .. })) {
+                    if self.exit_planned {
                         if save_failed {
-                            self.approve_exit(ctx);
+                            self.try_finish_exit(ctx);
                         } else {
-                            self.save_for_exit(ctx, false);
+                            self.request_local_save_for_exit(ctx);
                         }
                     }
                 }
                 ConfirmResponse::Canceled(ConfirmKind::Exit { .. }) => {
-                    if matches!(self.exit, Some(Exit::Confirming { .. })) {
-                        self.exit = None;
-                        self.state.editing_blocked = false;
-                    }
+                    self.exit_planned = false;
                 }
             }
         }

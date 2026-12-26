@@ -6,7 +6,7 @@ use crate::state::tab_content::TabContent;
 use crate::ui::theme::{self, Palette};
 use crate::windows::{backup_window::BackupWindow, new_file_window::NewFileWindow};
 
-use super::{operations::LockTabTask, DEFAULT_FONT_SIZE, Exit, ModalWindow, NotepadApp};
+use super::{operations::LockTabTask, DEFAULT_FONT_SIZE, ModalWindow, NotepadApp};
 
 impl NotepadApp {
     pub(super) fn show_menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -23,9 +23,10 @@ impl NotepadApp {
             .show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
+                        let editing_blocked = self.editing_blocked();
                         if ui
                             .add_enabled(
-                                !self.state.editing_blocked,
+                                !editing_blocked,
                                 egui::Button::new("New note").shortcut_text("Ctrl+N"),
                             )
                             .clicked()
@@ -36,7 +37,7 @@ impl NotepadApp {
 
                         if ui
                             .add_enabled(
-                                self.exit.is_none(),
+                                !editing_blocked,
                                 egui::Button::new("Save all").shortcut_text("Ctrl+S"),
                             )
                             .clicked()
@@ -47,7 +48,7 @@ impl NotepadApp {
 
                         if ui
                             .add_enabled(
-                                self.exit != Some(Exit::Approved),
+                                !self.exit_planned,
                                 egui::Button::new("Backups…"),
                             )
                             .clicked()
@@ -59,7 +60,10 @@ impl NotepadApp {
 
                         ui.separator();
 
-                        if ui.button("Exit").clicked() {
+                        if ui
+                            .add_enabled(!self.exit_planned, egui::Button::new("Exit"))
+                            .clicked()
+                        {
                             self.request_exit(&ctx);
                             ui.close();
                         }
@@ -102,7 +106,7 @@ impl NotepadApp {
 
                     if ui
                         .add_enabled(
-                            self.exit != Some(Exit::Approved),
+                            !self.exit_planned,
                             egui::Button::new("About").frame(false),
                         )
                         .clicked()
@@ -116,9 +120,8 @@ impl NotepadApp {
     pub(super) fn show_tabs_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let keys = self.state.tabs.keys();
-        let disk_busy = self.state.tabs.disk_busy();
-        let editing_blocked = self.state.editing_blocked;
-        let operation_busy = !self.state.operation_status.is_empty();
+        let editing_blocked = self.editing_blocked();
+        let notes_dir_busy = self.notes_dir_busy();
         let palette = Palette::for_visuals(ui.visuals());
 
         let mut tab_to_remove: Option<u64> = None;
@@ -151,6 +154,9 @@ impl NotepadApp {
                                     continue;
                                 };
                                 let tab_name = tab.name.clone();
+                                let tab_busy = self.is_tab_busy(key);
+                                let can_remove = !editing_blocked && !notes_dir_busy && !tab_busy;
+                                let can_lock = !editing_blocked && !notes_dir_busy && !tab_busy;
                                 let lock_state = match &tab.content {
                                     TabContent::Clear { .. } => None,
                                     TabContent::Opened { .. } => Some(false),
@@ -226,7 +232,7 @@ impl NotepadApp {
 
                                             let close_resp = ui
                                                 .add_enabled(
-                                                    !editing_blocked && !disk_busy,
+                                                    can_remove,
                                                     egui::Button::new(
                                                         egui::RichText::new("×")
                                                             .color(palette.text_muted),
@@ -254,7 +260,7 @@ impl NotepadApp {
                                         if lock_state == Some(false)
                                             && ui
                                                 .add_enabled(
-                                                    !disk_busy && !operation_busy,
+                                                    can_lock,
                                                     egui::Button::new("Lock note"),
                                                 )
                                                 .clicked()
@@ -264,7 +270,7 @@ impl NotepadApp {
                                         }
                                         if ui
                                             .add_enabled(
-                                                !disk_busy,
+                                                can_remove,
                                                 egui::Button::new("Delete note"),
                                             )
                                             .clicked()
@@ -354,8 +360,10 @@ impl NotepadApp {
         }
 
         let mut lock_active = false;
+        let notes_dir_busy = self.notes_dir_busy();
         let active_meta = self.active_tab.and_then(|key| {
             let tab = self.state.tabs.try_get(key)?;
+            let can_lock_tab = !notes_dir_busy && !self.is_tab_busy(key);
             Some(match &tab.content {
                 TabContent::Clear { text } => (
                     key,
@@ -366,16 +374,15 @@ impl NotepadApp {
                 TabContent::Opened { text, .. } => (
                     key,
                     "Encrypted (Unlocked)",
-                    true,
+                    can_lock_tab,
                     Some((text.line_count(), text.char_count())),
                 ),
                 TabContent::Closed { .. } => (key, "Encrypted (Locked)", false, None),
             })
         });
 
-        let editing_blocked = self.state.editing_blocked;
-        let disk_busy = self.state.tabs.disk_busy();
-        let operation_busy = !self.state.operation_status.is_empty();
+        let editing_blocked = self.editing_blocked();
+        let statuses = self.tasks.statuses();
 
         egui::Panel::bottom("status_bar")
             .frame(
@@ -386,10 +393,21 @@ impl NotepadApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if !self.state.operation_status.is_empty() {
+                    if !statuses.is_empty() {
                         ui.spinner();
+                        let text = statuses
+                            .iter()
+                            .map(|status| {
+                                if status.queued {
+                                    format!("{} (queued)", status.label)
+                                } else {
+                                    status.label.to_owned()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
                         ui.label(
-                            egui::RichText::new(self.state.operation_status)
+                            egui::RichText::new(text)
                                 .small()
                                 .color(palette.text_muted),
                         );
@@ -462,7 +480,7 @@ impl NotepadApp {
                                 );
                                 if ui
                                     .add_enabled(
-                                        !editing_blocked && !disk_busy && !operation_busy,
+                                        !editing_blocked,
                                         egui::Button::new(
                                             egui::RichText::new("Lock")
                                                 .small()

@@ -57,6 +57,14 @@ impl fmt::Debug for SaveStamp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TabActivity {
+    #[default]
+    Idle,
+    Locking,
+    Unlocking,
+}
+
 #[derive(Clone, Debug)]
 pub struct Tab {
     pub id: u64,
@@ -64,6 +72,7 @@ pub struct Tab {
     filename: String,
     pub content: TabContent,
     save_stamp: Option<SaveStamp>,
+    activity: TabActivity,
 }
 
 impl PartialEq for Tab {
@@ -130,6 +139,7 @@ impl Tab {
             filename,
             content,
             save_stamp,
+            activity: TabActivity::Idle,
         })
     }
 
@@ -145,7 +155,16 @@ impl Tab {
             filename: filename.to_string(),
             content: TabContent::read(&mut file)?,
             save_stamp: None,
+            activity: TabActivity::Idle,
         })
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.activity != TabActivity::Idle
+    }
+
+    pub(crate) fn set_activity(&mut self, activity: TabActivity) {
+        self.activity = activity;
     }
 
     pub(super) fn file_name(&self) -> &str {
@@ -397,6 +416,7 @@ mod tests {
             filename: "note.txt".to_string(),
             content: TabContent::Clear { text: NoteText::from("new note") },
             save_stamp: None,
+            activity: TabActivity::Idle,
         };
 
         assert!(matches!(
@@ -505,6 +525,7 @@ mod tests {
             filename: "note.txt".to_string(),
             content: TabContent::closed(),
             save_stamp: None,
+            activity: TabActivity::Idle,
         };
 
         tab.save_to(&path).unwrap();

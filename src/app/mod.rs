@@ -20,7 +20,7 @@ use crate::windows::{
     new_file_window::NewFileWindow,
 };
 
-use operations::Exit;
+use operations::AppResource;
 
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const MIN_FONT_SIZE: f32 = 11.0;
@@ -35,9 +35,10 @@ enum ModalWindow {
 
 pub struct NotepadApp {
     state: AppState,
-    tasks: TaskRunner<Self>,
-    exit: Option<Exit>,
-    queued_save: bool,
+    tasks: TaskRunner<Self, AppResource>,
+    exit_planned: bool,
+    last_save_failed: bool,
+    restore_rollback_failed: bool,
     editors: HashMap<u64, EditorState>,
     active_tab: Option<u64>,
     status_notice: Option<(String, Instant)>,
@@ -58,8 +59,9 @@ impl NotepadApp {
         Self {
             state,
             tasks: TaskRunner::new(ui_queue),
-            exit: None,
-            queued_save: false,
+            exit_planned: false,
+            last_save_failed: false,
+            restore_rollback_failed: false,
             editors: HashMap::new(),
             active_tab,
             status_notice: None,
@@ -87,13 +89,6 @@ impl NotepadApp {
             self.state.config.font_size = clamped;
             let _ = self.state.config.save();
         }
-    }
-
-    fn show_info(&mut self, message: impl Into<String>) {
-        self.info_messages.push_back(InfoDialog {
-            title: "Information",
-            message: message.into(),
-        });
     }
 
     fn show_error(&mut self, message: impl Into<String>) {
@@ -139,14 +134,19 @@ impl NotepadApp {
 }
 
 impl HasTaskRunner for NotepadApp {
-    fn task_runner_mut(&mut self) -> &mut TaskRunner<Self> {
+    type Resource = AppResource;
+
+    fn task_runner_mut(&mut self) -> &mut TaskRunner<Self, Self::Resource> {
         &mut self.tasks
     }
 }
 
 impl IpcTarget for NotepadApp {
     fn show_window(&mut self, ctx: &egui::Context, acknowledge: mpsc::Sender<()>) {
-        if self.exit != Some(Exit::Approved) {
+        if !self.can_exit_now() {
+            if self.exit_planned && !self.has_exit_confirm() {
+                self.exit_planned = false;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -163,9 +163,10 @@ impl eframe::App for NotepadApp {
         }
 
         tasks::drain_ui_queue(self, ctx);
+        self.try_finish_exit(ctx);
 
         let close_requested = ctx.input(|i| i.viewport().close_requested());
-        if close_requested && self.exit != Some(Exit::Approved) {
+        if close_requested && !self.can_exit_now() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.request_exit(ctx);
         }
@@ -192,7 +193,8 @@ impl eframe::App for NotepadApp {
         let ctx = ui.ctx().clone();
 
         if !self.has_modal() {
-            if !self.state.editing_blocked
+            let editing_blocked = self.editing_blocked();
+            if !editing_blocked
                 && ctx.input_mut(|i| {
                     i.consume_shortcut(&egui::KeyboardShortcut::new(
                         egui::Modifiers::COMMAND,
@@ -202,7 +204,7 @@ impl eframe::App for NotepadApp {
             {
                 self.modal = Some(ModalWindow::NewFile(NewFileWindow::new()));
             }
-            if self.exit.is_none()
+            if !editing_blocked
                 && ctx.input_mut(|i| {
                     i.consume_shortcut(&egui::KeyboardShortcut::new(
                         egui::Modifiers::COMMAND,
@@ -212,7 +214,7 @@ impl eframe::App for NotepadApp {
             {
                 self.request_save(&ctx);
             }
-            if !self.state.editing_blocked {
+            if !editing_blocked {
                 if ctx.input_mut(|i| {
                     i.consume_shortcut(&egui::KeyboardShortcut::new(
                         egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,

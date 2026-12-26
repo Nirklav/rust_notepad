@@ -40,6 +40,8 @@ mod tests {
     }
 
     impl HasTaskRunner for TestTarget {
+        type Resource = ();
+
         fn task_runner_mut(&mut self) -> &mut TaskRunner<Self> {
             &mut self.runner
         }

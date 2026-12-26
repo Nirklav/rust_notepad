@@ -1,111 +1,158 @@
-mod discard_restore;
+mod backup;
 mod lock_tab;
-mod publish_restore;
+mod restore;
 mod save;
-mod stage_restore;
 mod unlock_tab;
-mod upload_backup;
 
 use eframe::egui;
 
 use crate::error::AppError;
+use crate::state::config::Config;
 use crate::tasks::{spawn_task, BackgroundTask};
 use crate::windows::dialogs::{ConfirmDialog, ConfirmKind};
 
 use super::NotepadApp;
 
+pub(super) use backup::BackupTask;
 pub(super) use lock_tab::LockTabTask;
+pub(super) use restore::RestoreBackupTask;
 pub(super) use save::SaveNotesTask;
-pub(super) use stage_restore::StageRestoreTask;
 pub(super) use unlock_tab::UnlockTabTask;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Exit {
-    Waiting,
-    Saving,
-    Confirming { save_failed: bool },
-    Approved,
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AppResource {
+    Tab(u64),
+    NotesDir,
+    RemoteBackup,
 }
 
 impl NotepadApp {
-    pub(super) fn spawn(&mut self, ctx: &egui::Context, task: impl BackgroundTask<Self>) -> bool {
-        spawn_task(self, ctx, task)
+    pub(super) fn spawn(&mut self, ctx: &egui::Context, task: impl BackgroundTask<Self>) {
+        spawn_task(self, ctx, task);
     }
 
-    pub(super) fn can_start_operation(&self) -> bool {
-        self.state.operation_status.is_empty() && !self.tasks.has_active() && self.exit.is_none()
+    pub(super) fn all_notes_resources(&self) -> Vec<AppResource> {
+        let mut resources = vec![AppResource::NotesDir];
+        resources.extend(self.state.tabs.keys().into_iter().map(AppResource::Tab));
+        resources
     }
 
-    fn clear_operation_flags(&mut self) {
-        self.state.operation_status = "";
-        self.state.tabs.set_disk_busy(false);
+    pub(super) fn backup_resources(&self) -> Vec<AppResource> {
+        let mut resources = self.all_notes_resources();
+        resources.push(AppResource::RemoteBackup);
+        resources
     }
 
-    fn complete_operation(&mut self, ctx: &egui::Context, backup_current: bool) {
-        match self.exit {
-            Some(Exit::Saving) => self.approve_exit(ctx),
-            Some(Exit::Waiting) if backup_current => self.approve_exit(ctx),
-            Some(Exit::Waiting) => self.save_for_exit(ctx, self.state.config.auto_backup),
-            Some(Exit::Confirming { .. } | Exit::Approved) => (),
-            None => {
-                self.state.editing_blocked = false;
-                if std::mem::take(&mut self.queued_save) {
-                    self.spawn(ctx, SaveNotesTask::auto());
-                }
-            }
+    pub(super) fn editing_blocked(&self) -> bool {
+        self.exit_planned || self.state.tabs.is_restoring()
+    }
+
+    pub(super) fn notes_dir_busy(&self) -> bool {
+        !self.state.tabs.is_idle() || self.tasks.is_resource_busy(&AppResource::NotesDir)
+    }
+
+    pub(super) fn is_tab_busy(&self, key: u64) -> bool {
+        self.state.tabs.try_get(key).is_some_and(|tab| tab.is_busy())
+            || self.tasks.has_pending_exact(&[AppResource::Tab(key)])
+    }
+
+    pub(super) fn has_exit_confirm(&self) -> bool {
+        matches!(
+            self.confirm_dialog,
+            Some(ConfirmDialog {
+                kind: ConfirmKind::Exit { .. },
+                ..
+            })
+        )
+    }
+
+    pub(super) fn can_exit_now(&self) -> bool {
+        self.exit_planned && !self.tasks.has_important() && !self.has_exit_confirm()
+    }
+
+    pub(super) fn try_finish_exit(&self, ctx: &egui::Context) {
+        if self.can_exit_now() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
     pub(super) fn request_save(&mut self, ctx: &egui::Context) {
-        if self.exit.is_none() {
-            if self.can_start_operation() {
-                self.spawn(ctx, SaveNotesTask::auto());
-            } else {
-                self.queued_save = true;
-                self.state.operation_status = "Operation in progress. Save queued…";
+        if !self.editing_blocked() {
+            self.restore_rollback_failed = false;
+            let notes = self.all_notes_resources();
+            self.spawn(ctx, SaveNotesTask::auto(notes));
+            if self.state.config.auto_backup {
+                let backup = self.backup_resources();
+                self.spawn(ctx, BackupTask::auto(backup));
             }
         }
     }
 
+    pub(super) fn request_backup(&mut self, ctx: &egui::Context, config: Config) {
+        if !self.exit_planned {
+            self.restore_rollback_failed = false;
+            let notes = self.all_notes_resources();
+            let backup = self.backup_resources();
+            self.spawn(ctx, SaveNotesTask::manual(notes));
+            self.spawn(ctx, BackupTask::custom(config, backup));
+        }
+    }
+
+    pub(super) fn request_restore(&mut self, ctx: &egui::Context, config: Config) {
+        if !self.exit_planned {
+            let backup = self.backup_resources();
+            self.spawn(ctx, RestoreBackupTask::new(config, backup));
+        }
+    }
+
     pub(super) fn request_exit(&mut self, ctx: &egui::Context) {
-        if self.exit.is_some() {
+        if self.exit_planned {
             return;
         }
 
-        if self.can_start_operation() {
-            self.save_for_exit(ctx, self.state.config.auto_backup);
-        } else {
-            self.exit = Some(Exit::Waiting);
-            self.state.operation_status = "Finishing the current operation before exit…";
+        self.exit_planned = true;
+        self.restore_rollback_failed = false;
+        self.modal = None;
+        self.confirm_dialog = None;
+        self.info_messages.clear();
+
+        let notes = self.all_notes_resources();
+        self.spawn(ctx, SaveNotesTask::auto(notes));
+        if self.state.config.auto_backup {
+            let backup = self.backup_resources();
+            self.spawn(ctx, BackupTask::auto(backup));
         }
     }
 
-    pub(super) fn save_for_exit(&mut self, ctx: &egui::Context, backup: bool) {
-        self.spawn(ctx, SaveNotesTask::for_exit(backup));
-    }
-
-    pub(super) fn approve_exit(&mut self, ctx: &egui::Context) {
-        self.exit = Some(Exit::Approved);
-        self.state.editing_blocked = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    pub(super) fn request_local_save_for_exit(&mut self, ctx: &egui::Context) {
+        self.restore_rollback_failed = false;
+        let notes = self.all_notes_resources();
+        self.spawn(ctx, SaveNotesTask::manual(notes));
     }
 
     fn fail(&mut self, message: String, saving: bool) {
-        if self.exit.take().is_none() {
+        if !self.exit_planned {
             self.show_error(message);
             return;
         }
 
-        self.queued_save = false;
-        self.state.editing_blocked = true;
+        if !saving
+            && matches!(
+                self.confirm_dialog,
+                Some(ConfirmDialog {
+                    kind: ConfirmKind::Exit { save_failed: true },
+                    ..
+                })
+            )
+        {
+            return;
+        }
+
         let action_label = if saving {
             "Exit without saving"
         } else {
             "Save locally and exit"
         };
-        self.exit = Some(Exit::Confirming {
-            save_failed: saving,
-        });
         self.confirm_dialog = Some(ConfirmDialog {
             title: "Exit Notepad",
             message,
@@ -118,9 +165,11 @@ impl NotepadApp {
     }
 
     fn backup_failed(&mut self, error: AppError) {
-        self.fail(
-            format!("The requested notes were saved locally. Google Drive backup failed. {error}"),
-            false,
-        );
+        let message = if self.exit_planned {
+            format!("Google Drive backup failed. {error}")
+        } else {
+            format!("The requested notes were saved locally. Google Drive backup failed. {error}")
+        };
+        self.fail(message, false);
     }
 }

@@ -9,12 +9,20 @@ use crate::state::tab::{SaveStamp, Tab};
 #[derive(Default)]
 pub(crate) struct SavedNotes(Vec<(u64, SaveStamp)>);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TabsActivity {
+    #[default]
+    Idle,
+    Saving,
+    Restoring,
+}
+
 #[derive(Clone)]
 pub struct Tabs {
     tabs: HashMap<u64, Tab>,
     to_remove: Vec<PathBuf>,
     rev: u64,
-    disk_busy: bool,
+    activity: TabsActivity,
 }
 
 impl Tabs {
@@ -37,7 +45,7 @@ impl Tabs {
             tabs,
             to_remove: Vec::new(),
             rev,
-            disk_busy: false,
+            activity: TabsActivity::Idle,
         })
     }
 
@@ -100,7 +108,7 @@ impl Tabs {
     }
 
     pub fn add(&mut self, name: String, password: Option<String>) -> Result<u64, AppError> {
-        self.ensure_disk_available()?;
+        self.ensure_idle()?;
         for tab in self.tabs.values() {
             if tab.name == name {
                 return Err(AppError::FileAlreadyExist)
@@ -116,8 +124,11 @@ impl Tabs {
     }
 
     pub fn remove(&mut self, key: u64) -> Result<(), AppError> {
-        self.ensure_disk_available()?;
+        self.ensure_idle()?;
         let tab = self.tabs.get(&key).ok_or(AppError::internal("The note is already closed"))?;
+        if tab.is_busy() {
+            return Err(AppError::internal("The note is currently busy. Try again when finished"));
+        }
         let path = tab.remove()?;
 
         self.tabs.remove(&key);
@@ -128,8 +139,11 @@ impl Tabs {
 
     #[cfg(test)]
     pub(super) fn remove_in(&mut self, key: u64, dir: &Path) -> Result<(), AppError> {
-        self.ensure_disk_available()?;
+        self.ensure_idle()?;
         let tab = self.tabs.get(&key).ok_or(AppError::internal("The note is already closed"))?;
+        if tab.is_busy() {
+            return Err(AppError::internal("The note is currently busy. Try again when finished"));
+        }
         let path = tab.remove_in(dir)?;
 
         self.tabs.remove(&key);
@@ -138,21 +152,26 @@ impl Tabs {
         Ok(())
     }
 
-    pub(crate) fn disk_busy(&self) -> bool {
-        self.disk_busy
+    pub fn is_idle(&self) -> bool {
+        self.activity == TabsActivity::Idle
     }
 
-    pub(crate) fn set_disk_busy(&mut self, busy: bool) {
-        self.disk_busy = busy;
+    pub fn is_restoring(&self) -> bool {
+        self.activity == TabsActivity::Restoring
     }
 
-    pub(crate) fn ensure_disk_available(&self) -> Result<(), AppError> {
-        if self.disk_busy {
+    pub(crate) fn set_activity(&mut self, activity: TabsActivity) {
+        self.activity = activity;
+    }
+
+    fn ensure_idle(&self) -> Result<(), AppError> {
+        if !self.is_idle() {
             return Err(AppError::internal("The notes are being saved or restored. Try again when finished"));
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn same_notes(&self, other: &Self) -> bool {
         self.rev == other.rev && self.tabs == other.tabs
     }

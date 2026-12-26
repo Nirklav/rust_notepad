@@ -9,7 +9,6 @@ use crate::state;
 
 pub mod google_drive;
 mod restore;
-pub(crate) use restore::PreparedRestore;
 
 pub trait BackupStorage {
     fn save<'a, 'b>(&mut self, names: Names<'a, 'b>, file: &Path) -> Result<(), AppError>;
