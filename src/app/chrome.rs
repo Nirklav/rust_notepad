@@ -357,16 +357,18 @@ impl NotepadApp {
         let active_meta = self.active_tab.and_then(|key| {
             let tab = self.state.tabs.try_get(key)?;
             Some(match &tab.content {
-                TabContent::Clear { text } => {
-                    let lines = text.lines().count().max(1);
-                    let chars = text.chars().count();
-                    (key, "Plain text", false, Some((lines, chars)))
-                }
-                TabContent::Opened { text, .. } => {
-                    let lines = text.lines().count().max(1);
-                    let chars = text.chars().count();
-                    (key, "Encrypted (Unlocked)", true, Some((lines, chars)))
-                }
+                TabContent::Clear { text } => (
+                    key,
+                    "Plain text",
+                    false,
+                    Some((text.line_count(), text.char_count())),
+                ),
+                TabContent::Opened { text, .. } => (
+                    key,
+                    "Encrypted (Unlocked)",
+                    true,
+                    Some((text.line_count(), text.char_count())),
+                ),
                 TabContent::Closed { .. } => (key, "Encrypted (Locked)", false, None),
             })
         });

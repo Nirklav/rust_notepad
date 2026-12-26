@@ -3,6 +3,7 @@ use eframe::egui;
 use crate::state::tab_content::TabContent;
 use crate::ui::{
     password_text,
+    text_editor::{self, TextEditorConfig},
     theme::{self, Palette},
 };
 use crate::windows::new_file_window::NewFileWindow;
@@ -20,9 +21,15 @@ pub(super) fn clear_last_focused_closed_tab(ctx: &egui::Context) {
 impl NotepadApp {
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) {
         let editing_blocked = self.state.editing_blocked;
+        let has_modal = self.has_modal();
         let operation_busy = !self.state.operation_status.is_empty();
         let active_tab = self.active_tab;
-        let can_autofocus_password = !editing_blocked && !self.has_modal();
+        for (&id, editor) in &mut self.editors {
+            if Some(id) != active_tab {
+                editor.layout_cache.clear_galleys();
+            }
+        }
+        let can_autofocus_password = !editing_blocked && !has_modal;
         let palette = Palette::for_visuals(ui.visuals());
         let font_size = self.state.config.font_size;
         let word_wrap = self.state.config.word_wrap;
@@ -82,88 +89,19 @@ impl NotepadApp {
                             egui::Frame::NONE
                                 .inner_margin(egui::Margin::symmetric(14, 12))
                                 .show(ui, |ui| {
-                                    let available = ui.available_size();
-                                    let scroll = if word_wrap {
-                                        egui::ScrollArea::vertical()
-                                    } else {
-                                        egui::ScrollArea::both()
-                                    };
-                                    scroll
-                                        .id_salt(("note_scroll", key))
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            let mut layouter = |ui: &egui::Ui,
-                                                                buf: &dyn egui::TextBuffer,
-                                                                wrap_width: f32| {
-                                                let max_width = if word_wrap {
-                                                    wrap_width
-                                                } else {
-                                                    f32::INFINITY
-                                                };
-                                                let mut job = egui::text::LayoutJob::simple(
-                                                    buf.as_str().to_owned(),
-                                                    egui::FontId::monospace(font_size),
-                                                    palette.text_primary,
-                                                    max_width,
-                                                );
-                                                job.wrap.max_width = max_width;
-                                                job.keep_trailing_whitespace = true;
-                                                ui.painter().layout_job(job)
-                                            };
-
-                                            let response = ui.add(
-                                                egui::TextEdit::multiline(text)
-                                                    .id_salt(("note_editor", key))
-                                                    .font(egui::FontId::monospace(font_size))
-                                                    .min_size(available)
-                                                    .desired_width(if word_wrap {
-                                                        available.x
-                                                    } else {
-                                                        f32::INFINITY
-                                                    })
-                                                    .interactive(!editing_blocked)
-                                                    .lock_focus(true)
-                                                    .frame(egui::Frame::NONE)
-                                                    .layouter(&mut layouter),
-                                            );
-
-                                            if editing_blocked && response.has_focus() {
-                                                ui.memory_mut(|m| m.surrender_focus(response.id));
-                                            }
-
-                                            if !editing_blocked {
-                                                let editor_id = response.id;
-                                                response.context_menu(|ui| {
-                                                    if ui.button("Cut").clicked() {
-                                                        ui.memory_mut(|m| {
-                                                            m.request_focus(editor_id)
-                                                        });
-                                                        ctx.send_viewport_cmd(
-                                                            egui::ViewportCommand::RequestCut,
-                                                        );
-                                                        ui.close();
-                                                    }
-                                                    if ui.button("Copy").clicked() {
-                                                        ui.memory_mut(|m| {
-                                                            m.request_focus(editor_id)
-                                                        });
-                                                        ctx.send_viewport_cmd(
-                                                            egui::ViewportCommand::RequestCopy,
-                                                        );
-                                                        ui.close();
-                                                    }
-                                                    if ui.button("Paste").clicked() {
-                                                        ui.memory_mut(|m| {
-                                                            m.request_focus(editor_id)
-                                                        });
-                                                        ctx.send_viewport_cmd(
-                                                            egui::ViewportCommand::RequestPaste,
-                                                        );
-                                                        ui.close();
-                                                    }
-                                                });
-                                            }
-                                        });
+                                    let editor_state = self.editors.entry(key).or_default();
+                                    text_editor::show(
+                                        ui,
+                                        text,
+                                        editor_state,
+                                        TextEditorConfig {
+                                            id_salt: key,
+                                            font_size,
+                                            word_wrap,
+                                            interactive: !editing_blocked && !has_modal,
+                                            text_color: palette.text_primary,
+                                        },
+                                    );
                                 });
                         }
                         TabContent::Closed { password, error } => {

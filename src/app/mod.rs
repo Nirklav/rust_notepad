@@ -3,13 +3,14 @@ mod dialogs;
 mod editor;
 mod worker;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 
 use crate::ipc::ipc_command::WindowActivation;
 use crate::state::app_state::AppState;
+use crate::ui::text_editor::EditorState;
 use crate::ui::theme;
 use crate::windows::{
     backup_window::BackupWindow,
@@ -34,6 +35,7 @@ pub struct NotepadApp {
     state: AppState,
     activation: WindowActivation,
     worker: Worker,
+    editors: HashMap<u64, EditorState>,
     active_tab: Option<u64>,
     status_notice: Option<(String, Instant)>,
     titlebar_synced: bool,
@@ -54,6 +56,7 @@ impl NotepadApp {
             state,
             activation,
             worker: Worker::new(),
+            editors: HashMap::new(),
             active_tab,
             status_notice: None,
             titlebar_synced: false,

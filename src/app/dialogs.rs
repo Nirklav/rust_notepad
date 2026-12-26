@@ -89,6 +89,7 @@ impl NotepadApp {
                         if let Err(error) = self.state.tabs.remove(key) {
                             self.show_error(error.to_string());
                         } else {
+                            self.editors.remove(&key);
                             self.ensure_active_tab();
                         }
                     }

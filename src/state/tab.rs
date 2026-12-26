@@ -261,7 +261,7 @@ fn note_metadata(path: &Path) -> Result<fs::Metadata, AppError> {
 mod tests {
     use super::*;
     use crate::encrypted_note;
-    use crate::state::{tab_content::LEGACY_FIXTURE, tabs::Tabs};
+    use crate::state::{note_text::NoteText, tab_content::LEGACY_FIXTURE, tabs::Tabs};
     use crate::ui::password_text::PasswordText;
 
     struct TestDir(PathBuf);
@@ -300,7 +300,7 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("note.txt");
         let mut file = File::create(&path).unwrap();
-        encrypted_note::save(&mut file, "protected text", "passphrase").unwrap();
+        encrypted_note::save(&mut file, &NoteText::from("protected text"), "passphrase").unwrap();
         drop(file);
 
         let original = fs::read(&path).unwrap();
@@ -395,7 +395,7 @@ mod tests {
             id: 1,
             name: "note".to_string(),
             filename: "note.txt".to_string(),
-            content: TabContent::Clear { text: "new note".to_string() },
+            content: TabContent::Clear { text: NoteText::from("new note") },
             save_stamp: None,
         };
 
@@ -461,7 +461,7 @@ mod tests {
         let dir = TestDir::new();
         let path = dir.0.join("note.txt");
         let mut file = File::create(&path).unwrap();
-        encrypted_note::save(&mut file, "protected text", "passphrase").unwrap();
+        encrypted_note::save(&mut file, &NoteText::from("protected text"), "passphrase").unwrap();
         drop(file);
         let original = fs::read(&path).unwrap();
         let mut tab = Tab::load(1, &path).unwrap();

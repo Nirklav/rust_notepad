@@ -6,6 +6,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::error::AppError;
 use crate::encrypted_note::EnvelopeFingerprint;
 use crate::hash::Fingerprint;
+use crate::state::note_text::NoteText;
 use crate::ui::password_text::PasswordText;
 use crate::{aes, encrypted_note, hash};
 
@@ -33,8 +34,8 @@ enum StoredNote {
 
 #[derive(Clone, PartialEq)]
 pub enum TabContent {
-    Clear { text: String },
-    Opened { text: String, password: String },
+    Clear { text: NoteText },
+    Opened { text: NoteText, password: String },
     Closed {
         password: PasswordText,
         error: Option<String>,
@@ -53,13 +54,8 @@ impl fmt::Debug for TabContent {
 
 impl Drop for TabContent {
     fn drop(&mut self) {
-        match self {
-            Self::Clear { text } => text.zeroize(),
-            Self::Opened { text, password } => {
-                text.zeroize();
-                password.zeroize();
-            }
-            Self::Closed { .. } => (),
+        if let Self::Opened { password, .. } = self {
+            password.zeroize();
         }
     }
 }
@@ -75,10 +71,10 @@ impl TabContent {
     pub fn new(password: Option<String>) -> Result<Self, AppError> {
         Ok(match password {
             None => TabContent::Clear {
-                text: String::new(),
+                text: NoteText::new(),
             },
             Some(password) => TabContent::Opened {
-                text: String::new(),
+                text: NoteText::new(),
                 password,
             },
         })
@@ -87,10 +83,12 @@ impl TabContent {
     pub fn read(file: &mut (impl Read + Seek)) -> Result<Self, AppError> {
         Ok(match Self::read_format(file)? {
             StoredNote::Unmarked | StoredNote::LegacyPrefixedText => {
-                let mut text = String::new();
+                let mut text = Zeroizing::new(String::new());
                 file.rewind()?;
                 file.read_to_string(&mut text)?;
-                TabContent::Clear { text }
+                TabContent::Clear {
+                    text: NoteText::from_zeroizing_string(text),
+                }
             }
             // Keep damaged encrypted notes locked so unlock can report the error in the UI.
             StoredNote::Legacy(_) | StoredNote::MalformedLegacy | StoredNote::Authenticated => {
@@ -177,7 +175,7 @@ impl TabContent {
         };
         Ok((
             TabContent::Opened {
-                text,
+                text: NoteText::from_zeroizing_string(Zeroizing::new(text)),
                 password: password.to_owned(),
             },
             envelope,
@@ -200,13 +198,13 @@ impl TabContent {
         let TabContent::Opened { text, .. } = self else {
             return None;
         };
-        Some(hash::fingerprint(&[text.as_bytes()]))
+        Some(text.fingerprint())
     }
 
     pub fn save(&self, file: &mut impl Write) -> Result<Option<EnvelopeFingerprint>, AppError> {
         let envelope = match self {
             TabContent::Clear { text } => {
-                file.write_all(text.as_bytes())?;
+                text.write_to(file)?;
                 None
             }
             TabContent::Opened { text, password } => {
@@ -287,7 +285,7 @@ mod tests {
 
     fn protected(text: &str, password: &str) -> TabContent {
         TabContent::Opened {
-            text: text.to_owned(),
+            text: NoteText::from(text),
             password: password.to_owned(),
         }
     }
@@ -327,7 +325,7 @@ mod tests {
         let text = format!("ENC{}📝", "a".repeat(UTF8_BUFFER_LEN - 1));
         assert_eq!(
             TabContent::read(&mut Cursor::new(text.as_bytes())).unwrap(),
-            TabContent::Clear { text: text.clone() }
+            TabContent::Clear { text: text.clone().into() }
         );
         TabContent::validate_backup(&mut Cursor::new(text.as_bytes())).unwrap();
 
@@ -406,7 +404,7 @@ mod tests {
     fn saves_clear_and_protected_notes_through_short_writes() {
         let text = "A note spanning multiple AES blocks, with café and 📝.";
         let clear = TabContent::Clear {
-            text: text.to_owned(),
+            text: NoteText::from(text),
         };
         let mut clear_output = ShortWriter::default();
         clear.save(&mut clear_output).unwrap();

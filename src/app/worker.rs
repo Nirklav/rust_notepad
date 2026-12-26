@@ -365,6 +365,7 @@ impl NotepadApp {
                 match result {
                     Ok(tabs) => {
                         self.state.tabs.merge_restored(tabs);
+                        self.editors.clear();
                         self.ensure_active_tab();
                         self.set_notice("Backup restored");
                     }
@@ -387,6 +388,7 @@ impl NotepadApp {
                 if let Some(tab) = self.state.tabs.try_get_mut(key) {
                     tab.update(&unlocked_tab);
                 }
+                self.editors.remove(&key);
                 editor::clear_last_focused_closed_tab(ctx);
             }
             Outcome::Unlocked(key, Err(error)) => {
@@ -406,6 +408,7 @@ impl NotepadApp {
                 if let Some(tab) = self.state.tabs.try_get_mut(key) {
                     tab.update(&locked_tab);
                 }
+                self.editors.remove(&key);
                 editor::clear_last_focused_closed_tab(ctx);
                 self.set_notice("Note locked");
             }

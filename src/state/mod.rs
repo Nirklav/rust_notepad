@@ -7,6 +7,7 @@ pub mod app_state;
 pub mod tabs;
 pub mod tab;
 pub mod tab_content;
+pub mod note_text;
 pub mod config;
 mod file_permissions;
 

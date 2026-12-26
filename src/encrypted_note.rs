@@ -6,6 +6,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
 use crate::hash::{self, Fingerprint};
+use crate::state::note_text::NoteText;
 
 // The leading byte cannot occur in UTF-8. The format version fixes both the
 // layout (marker, version, salt, nonce, ciphertext, tag) and the KDF parameters.
@@ -86,10 +87,11 @@ pub(crate) fn decode_plaintext(mut bytes: Zeroizing<Vec<u8>>) -> Result<String, 
 
 pub fn save(
     file: &mut impl Write,
-    text: &str,
+    text: &NoteText,
     password: &str,
 ) -> Result<EnvelopeFingerprint, AppError> {
-    let plaintext_len = u64::try_from(text.len()).map_err(|_| AppError::NoteEncryptionFailed)?;
+    let plaintext_len =
+        u64::try_from(text.byte_len()).map_err(|_| AppError::NoteEncryptionFailed)?;
     if plaintext_len > P_MAX {
         return Err(AppError::NoteEncryptionFailed);
     }
@@ -103,15 +105,7 @@ pub fn save(
     header[NONCE_START..].copy_from_slice(&nonce);
 
     let cipher = cipher(password, &header[SALT_START..NONCE_START])?;
-    let mut bytes = Zeroizing::new(Vec::new());
-    let capacity = text
-        .len()
-        .checked_add(TAG_LEN)
-        .ok_or(AppError::NoteEncryptionFailed)?;
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| AppError::NoteEncryptionFailed)?;
-    bytes.extend_from_slice(text.as_bytes());
+    let mut bytes = text.to_zeroizing_bytes(TAG_LEN)?;
     cipher
         .encrypt_in_place(&nonce.into(), &header, &mut *bytes)
         .map_err(|_| AppError::NoteEncryptionFailed)?;
