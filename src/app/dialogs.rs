@@ -7,10 +7,10 @@ use crate::windows::{
     new_file_window::NewFileAction,
 };
 
-use super::{operations::AppResource, AppMode, ModalWindow, NotepadApp};
+use super::{operations::AppResource, ModalWindow, NotepadApp};
 
 impl NotepadApp {
-    pub(super) fn request_remove_tab(&mut self, key: u64) {
+    pub(super) fn confirm_remove_tab(&mut self, key: u64) {
         let Some(tab) = self.state.tabs.try_get(key) else {
             return;
         };
@@ -26,10 +26,10 @@ impl NotepadApp {
 
     pub(super) fn show_dialogs(&mut self, ctx: &egui::Context) {
         let editing_blocked = self.editing_blocked();
-        let notes_dir_busy = self.notes_dir_busy();
+        let tabs_busy = self.tabs_busy();
         let statuses = self.tasks.statuses();
         let backup_busy = editing_blocked
-            || notes_dir_busy
+            || tabs_busy
             || self.tasks.is_resource_busy(&AppResource::RemoteBackup);
 
         let has_overlay = !self.info_messages.is_empty() || self.confirm_dialog.is_some();
@@ -40,20 +40,16 @@ impl NotepadApp {
                     match window.show(
                         ctx,
                         &self.state,
-                        editing_blocked || notes_dir_busy,
+                        editing_blocked || tabs_busy,
                         has_overlay,
                     ) {
                         NewFileAction::None => (),
                         NewFileAction::Close => self.modal = None,
                         NewFileAction::Create { name, password } => {
-                            if !(editing_blocked || notes_dir_busy) {
-                                match self.state.tabs.add(name, password) {
-                                    Ok(id) => {
-                                        self.modal = None;
-                                        self.active_tab = Some(id);
-                                    }
-                                    Err(error) => window.set_error(error.to_string()),
-                                }
+                            if !(editing_blocked || tabs_busy) {
+                                let modal_seq = window.open_seq();
+                                window.set_creating(true);
+                                self.request_create_tab(ctx, name, password, modal_seq);
                             }
                         }
                     }
@@ -105,14 +101,7 @@ impl NotepadApp {
             match dialogs::show_confirm(ctx, &mut self.confirm_dialog) {
                 ConfirmResponse::Pending => (),
                 ConfirmResponse::Confirmed(ConfirmKind::RemoveTab(key)) => {
-                    if !self.editing_blocked() && !self.notes_dir_busy() && !self.is_tab_busy(key) {
-                        if let Err(error) = self.state.tabs.remove(key) {
-                            self.show_error(error.to_string());
-                        } else {
-                            self.editors.remove(&key);
-                            self.ensure_active_tab();
-                        }
-                    }
+                    self.request_delete_tab(ctx, key);
                 }
                 ConfirmResponse::Canceled(ConfirmKind::RemoveTab(_)) => (),
                 ConfirmResponse::Confirmed(ConfirmKind::RestoreBackup(config)) => {
@@ -122,7 +111,7 @@ impl NotepadApp {
                 ConfirmResponse::Confirmed(ConfirmKind::Exit { save_failed }) => {
                     if self.is_exiting() {
                         if save_failed {
-                            self.mode = AppMode::ForceExiting;
+                            self.lifecycle.confirm_force_exit();
                             self.try_finish_exit(ctx);
                         } else {
                             self.request_local_save_for_exit(ctx);
@@ -130,12 +119,7 @@ impl NotepadApp {
                     }
                 }
                 ConfirmResponse::Canceled(ConfirmKind::Exit { .. }) => {
-                    self.mode = match self.mode {
-                        AppMode::Exiting {
-                            recovery_required: true,
-                        } => AppMode::RecoveryRequired,
-                        _ => AppMode::Normal,
-                    };
+                    self.lifecycle.cancel_exit();
                 }
             }
         }

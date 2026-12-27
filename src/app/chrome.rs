@@ -6,7 +6,7 @@ use crate::state::tab_content::TabContent;
 use crate::ui::theme::{self, Palette};
 use crate::windows::{backup_window::BackupWindow, new_file_window::NewFileWindow};
 
-use super::{operations::LockTabTask, DEFAULT_FONT_SIZE, ModalWindow, NotepadApp};
+use super::{DEFAULT_FONT_SIZE, ModalWindow, NotepadApp};
 
 impl NotepadApp {
     pub(super) fn show_menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -121,7 +121,8 @@ impl NotepadApp {
         let ctx = ui.ctx().clone();
         let keys = self.state.tabs.keys();
         let editing_blocked = self.editing_blocked();
-        let notes_dir_busy = self.notes_dir_busy();
+        let tabs_busy = self.tabs_busy();
+        let tabs_exclusive = self.tabs_exclusive();
         let palette = Palette::for_visuals(ui.visuals());
 
         let mut tab_to_remove: Option<u64> = None;
@@ -155,8 +156,8 @@ impl NotepadApp {
                                 };
                                 let tab_name = tab.name.clone();
                                 let tab_busy = self.is_tab_busy(key);
-                                let can_remove = !editing_blocked && !notes_dir_busy && !tab_busy;
-                                let can_lock = !editing_blocked && !notes_dir_busy && !tab_busy;
+                                let can_remove = !editing_blocked && !tabs_busy && !tab_busy;
+                                let can_lock = !editing_blocked && !tabs_exclusive && !tab_busy;
                                 let lock_state = match &tab.content {
                                     TabContent::Clear { .. } => None,
                                     TabContent::Opened { .. } => Some(false),
@@ -333,10 +334,10 @@ impl NotepadApp {
             });
 
         if let Some(key) = tab_to_lock {
-            self.spawn(&ctx, LockTabTask::new(key));
+            self.request_lock_tab(&ctx, key);
         }
         if let Some(key) = tab_to_remove {
-            self.request_remove_tab(key);
+            self.confirm_remove_tab(key);
         }
         if open_new_file {
             self.modal = Some(ModalWindow::NewFile(NewFileWindow::new()));
@@ -360,10 +361,10 @@ impl NotepadApp {
         }
 
         let mut lock_active = false;
-        let notes_dir_busy = self.notes_dir_busy();
+        let tabs_exclusive = self.tabs_exclusive();
         let active_meta = self.active_tab.and_then(|key| {
             let tab = self.state.tabs.try_get(key)?;
-            let can_lock_tab = !notes_dir_busy && !self.is_tab_busy(key);
+            let can_lock_tab = !tabs_exclusive && !self.is_tab_busy(key);
             Some(match &tab.content {
                 TabContent::Clear { text } => (
                     key,
@@ -501,7 +502,7 @@ impl NotepadApp {
 
         if lock_active {
             if let Some((key, _, _, _)) = active_meta {
-                self.spawn(&ctx, LockTabTask::new(key));
+                self.request_lock_tab(&ctx, key);
             }
         }
     }

@@ -1,6 +1,7 @@
 mod chrome;
 mod dialogs;
 mod editor;
+mod lifecycle;
 mod operations;
 
 use std::collections::{HashMap, VecDeque};
@@ -20,21 +21,13 @@ use crate::windows::{
     new_file_window::NewFileWindow,
 };
 
+use lifecycle::AppLifecycle;
 use operations::AppResource;
 
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const MIN_FONT_SIZE: f32 = 11.0;
 const MAX_FONT_SIZE: f32 = 28.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(3);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum AppMode {
-    Normal,
-    Restoring,
-    RecoveryRequired,
-    Exiting { recovery_required: bool },
-    ForceExiting,
-}
 
 enum ModalWindow {
     NewFile(NewFileWindow),
@@ -45,7 +38,7 @@ enum ModalWindow {
 pub struct NotepadApp {
     state: AppState,
     tasks: TaskRunner<Self, AppResource>,
-    mode: AppMode,
+    lifecycle: AppLifecycle,
     editors: HashMap<u64, EditorState>,
     active_tab: Option<u64>,
     status_notice: Option<(String, Instant)>,
@@ -66,7 +59,7 @@ impl NotepadApp {
         Self {
             state,
             tasks: TaskRunner::new(ui_queue),
-            mode: AppMode::Normal,
+            lifecycle: AppLifecycle::new(),
             editors: HashMap::new(),
             active_tab,
             status_notice: None,
@@ -148,16 +141,12 @@ impl HasTaskRunner for NotepadApp {
 
 impl IpcTarget for NotepadApp {
     fn show_window(&mut self, ctx: &egui::Context, acknowledge: mpsc::Sender<()>) {
-        if !self.can_exit_now() {
-            if matches!(
-                self.mode,
-                AppMode::Exiting {
-                    recovery_required: false
-                }
-            ) && !self.has_exit_confirm()
-            {
-                self.mode = AppMode::Normal;
-            }
+        let has_exit_confirm = self.has_exit_confirm();
+        if self
+            .lifecycle
+            .allows_ipc_activate(self.tasks.has_important(), has_exit_confirm)
+        {
+            self.lifecycle.on_ipc_activate(has_exit_confirm);
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

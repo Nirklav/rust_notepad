@@ -1,58 +1,58 @@
 mod backup;
+mod create_tab;
 mod lock_tab;
+mod remove_tab;
 mod restore;
 mod save;
 mod unlock_tab;
 
 use eframe::egui;
+use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::state::config::Config;
 use crate::tasks::{spawn_task, BackgroundTask};
 use crate::windows::dialogs::{ConfirmDialog, ConfirmKind};
 
-use super::{AppMode, NotepadApp};
+use super::{lifecycle::ExitTransition, NotepadApp};
 
-pub(super) use lock_tab::LockTabTask;
-pub(super) use restore::DownloadBackupTask;
-pub(super) use save::SaveNotesTask;
-pub(super) use unlock_tab::UnlockTabTask;
+use create_tab::CreateTabTask;
+use lock_tab::LockTabTask;
+use remove_tab::RemoveTabTask;
+use restore::DownloadBackupTask;
+use save::SaveNotesTask;
+use unlock_tab::UnlockTabTask;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum AppResource {
     Tab(u64),
-    NotesDir,
+    Tabs,
     RemoteBackup,
 }
 
 impl NotepadApp {
-    pub(super) fn spawn(&mut self, ctx: &egui::Context, task: impl BackgroundTask<Self>) {
+    fn spawn(&mut self, ctx: &egui::Context, task: impl BackgroundTask<Self>) {
         spawn_task(self, ctx, task);
     }
 
-    pub(super) fn all_notes_resources(&self) -> Vec<AppResource> {
-        let mut resources = vec![AppResource::NotesDir];
-        resources.extend(self.state.tabs.keys().into_iter().map(AppResource::Tab));
-        resources
-    }
-
     pub(super) fn is_exiting(&self) -> bool {
-        matches!(self.mode, AppMode::Exiting { .. } | AppMode::ForceExiting)
+        self.lifecycle.is_exiting()
     }
 
     pub(super) fn editing_blocked(&self) -> bool {
-        matches!(
-            self.mode,
-            AppMode::Restoring | AppMode::Exiting { .. } | AppMode::ForceExiting
-        )
+        self.lifecycle.editing_blocked()
     }
 
-    pub(super) fn notes_dir_busy(&self) -> bool {
-        self.tasks.is_resource_busy(&AppResource::NotesDir)
+    pub(super) fn tabs_busy(&self) -> bool {
+        self.tasks.is_resource_busy(&AppResource::Tabs)
+    }
+
+    pub(super) fn tabs_exclusive(&self) -> bool {
+        self.tasks.is_resource_exclusive(&AppResource::Tabs)
     }
 
     pub(super) fn is_tab_busy(&self, key: u64) -> bool {
-        self.tasks.has_exact_resources(&[AppResource::Tab(key)])
+        self.tasks.is_resource_busy(&AppResource::Tab(key))
     }
 
     pub(super) fn has_exit_confirm(&self) -> bool {
@@ -66,7 +66,8 @@ impl NotepadApp {
     }
 
     pub(super) fn can_exit_now(&self) -> bool {
-        self.is_exiting() && !self.tasks.has_important() && !self.has_exit_confirm()
+        self.lifecycle
+            .can_exit_now(self.tasks.has_important(), self.has_exit_confirm())
     }
 
     pub(super) fn try_finish_exit(&self, ctx: &egui::Context) {
@@ -75,40 +76,58 @@ impl NotepadApp {
         }
     }
 
+    pub(super) fn request_create_tab(
+        &mut self,
+        ctx: &egui::Context,
+        name: String,
+        password: Option<Zeroizing<String>>,
+        modal_seq: u64,
+    ) {
+        if !self.editing_blocked() {
+            self.spawn(ctx, CreateTabTask::new(name, password, modal_seq));
+        }
+    }
+
+    pub(super) fn request_delete_tab(&mut self, ctx: &egui::Context, key: u64) {
+        if !self.editing_blocked() {
+            self.spawn(ctx, RemoveTabTask::new(key));
+        }
+    }
+
+    pub(super) fn request_lock_tab(&mut self, ctx: &egui::Context, key: u64) {
+        if !self.editing_blocked() {
+            self.spawn(ctx, LockTabTask::new(key));
+        }
+    }
+
+    pub(super) fn request_unlock_tab(&mut self, ctx: &egui::Context, key: u64) {
+        if !self.editing_blocked() {
+            self.spawn(ctx, UnlockTabTask::new(key));
+        }
+    }
+
     pub(super) fn request_save(&mut self, ctx: &egui::Context) {
         if !self.editing_blocked() {
-            if self.mode == AppMode::RecoveryRequired {
-                self.mode = AppMode::Normal;
-            }
-            let notes = self.all_notes_resources();
-            self.spawn(ctx, SaveNotesTask::auto(notes));
+            self.spawn(ctx, SaveNotesTask::auto());
         }
     }
 
     pub(super) fn request_backup(&mut self, ctx: &egui::Context, config: Config) {
         if !self.editing_blocked() {
-            if self.mode == AppMode::RecoveryRequired {
-                self.mode = AppMode::Normal;
-            }
-            let notes = self.all_notes_resources();
-            self.spawn(ctx, SaveNotesTask::manual_with_backup(notes, config));
+            self.spawn(ctx, SaveNotesTask::manual_with_backup(config));
         }
     }
 
     pub(super) fn request_restore(&mut self, ctx: &egui::Context, config: Config) {
-        if !self.editing_blocked() {
-            self.mode = AppMode::Restoring;
+        if self.lifecycle.begin_restore() {
             self.spawn(ctx, DownloadBackupTask::new(config));
         }
     }
 
     pub(super) fn request_exit(&mut self, ctx: &egui::Context) {
-        match self.mode {
-            AppMode::Exiting { .. } | AppMode::ForceExiting => (),
-            AppMode::RecoveryRequired => {
-                self.mode = AppMode::Exiting {
-                    recovery_required: true,
-                };
+        match self.lifecycle.request_exit() {
+            ExitTransition::AlreadyExiting => (),
+            ExitTransition::ConfirmRecoveryExit => {
                 self.modal = None;
                 self.info_messages.clear();
                 self.confirm_dialog = Some(ConfirmDialog {
@@ -119,27 +138,22 @@ impl NotepadApp {
                     kind: ConfirmKind::Exit { save_failed: true },
                 });
             }
-            AppMode::Normal | AppMode::Restoring => {
-                self.mode = AppMode::Exiting {
-                    recovery_required: false,
-                };
+            ExitTransition::StartAutoSaveExit => {
                 self.modal = None;
                 self.confirm_dialog = None;
                 self.info_messages.clear();
 
-                let notes = self.all_notes_resources();
-                self.spawn(ctx, SaveNotesTask::auto(notes));
+                self.spawn(ctx, SaveNotesTask::auto_for_exit());
             }
         }
     }
 
     pub(super) fn request_local_save_for_exit(&mut self, ctx: &egui::Context) {
-        let notes = self.all_notes_resources();
-        self.spawn(ctx, SaveNotesTask::manual(notes));
+        self.spawn(ctx, SaveNotesTask::manual());
     }
 
     fn fail(&mut self, message: String, saving: bool) {
-        if self.mode == AppMode::ForceExiting {
+        if self.lifecycle.is_force_exiting() {
             return;
         }
         if !self.is_exiting() {

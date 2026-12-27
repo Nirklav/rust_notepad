@@ -8,7 +8,7 @@ use crate::ui::{
 };
 use crate::windows::new_file_window::NewFileWindow;
 
-use super::{operations::UnlockTabTask, ModalWindow, NotepadApp};
+use super::{ModalWindow, NotepadApp};
 
 fn last_focused_closed_tab_id() -> egui::Id {
     egui::Id::unique("last_focused_closed_tab")
@@ -25,12 +25,12 @@ pub(super) fn clear_last_focused_closed_tab(ctx: &egui::Context, key: u64) {
 impl NotepadApp {
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) {
         let editing_blocked = self.editing_blocked();
-        let notes_dir_busy = self.notes_dir_busy();
+        let tabs_exclusive = self.tabs_exclusive();
         let has_modal = self.has_modal();
         let active_tab = self.active_tab;
         let active_tab_busy = active_tab.is_some_and(|key| self.is_tab_busy(key));
         let tab_blocked = editing_blocked || active_tab_busy;
-        let can_unlock = !tab_blocked && !notes_dir_busy;
+        let can_unlock = !tab_blocked && !tabs_exclusive;
         for (&id, editor) in &mut self.editors {
             if Some(id) != active_tab {
                 editor.layout_cache.clear_galleys();
@@ -200,7 +200,7 @@ impl NotepadApp {
                     }
 
                     if should_unlock {
-                        self.spawn(&ctx, UnlockTabTask::new(key));
+                        self.request_unlock_tab(&ctx, key);
                     }
                 });
             });

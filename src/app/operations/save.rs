@@ -1,6 +1,6 @@
 use eframe::egui;
 
-use crate::app::{AppMode, NotepadApp};
+use crate::app::NotepadApp;
 use crate::backups::BackupArchive;
 use crate::error::AppError;
 use crate::hash::Fingerprint;
@@ -9,7 +9,7 @@ use crate::state::{
     config::Config,
     tabs::{SavedNotes, Tabs, TabsRevision},
 };
-use crate::tasks::{BackgroundTask, TaskError};
+use crate::tasks::{BackgroundTask, ResourceAccess, TaskError};
 
 use super::{backup::UploadBackupTask, AppResource};
 
@@ -21,45 +21,53 @@ enum BackupAfter {
     Custom(Config),
 }
 
-pub(in crate::app) struct SaveNotesTask {
-    resources: Vec<AppResource>,
+pub(super) struct SaveNotesTask {
     dedup_key: Option<&'static str>,
     backup_after: BackupAfter,
+    user_initiated: bool,
 }
 
 impl SaveNotesTask {
-    pub(in crate::app) fn auto(resources: Vec<AppResource>) -> Self {
+    pub(super) fn auto() -> Self {
         Self {
-            resources,
             dedup_key: Some(SAVE_AUTO_KEY),
             backup_after: BackupAfter::Auto,
+            user_initiated: true,
         }
     }
 
-    pub(in crate::app) fn manual(resources: Vec<AppResource>) -> Self {
+    pub(super) fn auto_for_exit() -> Self {
         Self {
-            resources,
+            dedup_key: Some(SAVE_AUTO_KEY),
+            backup_after: BackupAfter::Auto,
+            user_initiated: false,
+        }
+    }
+
+    pub(super) fn manual() -> Self {
+        Self {
             dedup_key: None,
             backup_after: BackupAfter::None,
+            user_initiated: true,
         }
     }
 
-    pub(in crate::app) fn manual_with_backup(resources: Vec<AppResource>, config: Config) -> Self {
+    pub(super) fn manual_with_backup(config: Config) -> Self {
         Self {
-            resources,
             dedup_key: None,
             backup_after: BackupAfter::Custom(config),
+            user_initiated: true,
         }
     }
 }
 
-pub(in crate::app) struct PackRequest {
+pub(super) struct PackRequest {
     config: Config,
     skip_if: Option<String>,
     is_auto: bool,
 }
 
-pub(in crate::app) enum PackedBackup {
+pub(super) enum PackedBackup {
     Ready {
         config: Config,
         archive: BackupArchive,
@@ -69,7 +77,7 @@ pub(in crate::app) enum PackedBackup {
     Failed(AppError),
 }
 
-pub(in crate::app) enum SaveOutput {
+pub(super) enum SaveOutput {
     Saved {
         saved: SavedNotes,
         packed: Option<PackedBackup>,
@@ -94,8 +102,8 @@ impl BackgroundTask<NotepadApp> for SaveNotesTask {
         true
     }
 
-    fn resources(&self) -> Vec<AppResource> {
-        self.resources.clone()
+    fn resources(&self) -> Vec<ResourceAccess<AppResource>> {
+        vec![ResourceAccess::Exclusive(AppResource::Tabs)]
     }
 
     fn dedup_key(&self) -> Option<&'static str> {
@@ -107,7 +115,10 @@ impl BackgroundTask<NotepadApp> for SaveNotesTask {
         app: &mut NotepadApp,
         _ctx: &egui::Context,
     ) -> Option<(Self::Input, Self::State)> {
-        if app.has_exit_confirm() || app.mode == AppMode::RecoveryRequired {
+        if !app
+            .lifecycle
+            .allows_save_prepare(app.has_exit_confirm(), self.user_initiated)
+        {
             return None;
         }
         let pack = match self.backup_after {
@@ -169,8 +180,8 @@ impl BackgroundTask<NotepadApp> for SaveNotesTask {
     ) {
         match result {
             Ok(SaveOutput::Saved { saved, packed }) => {
-                app.state.tabs.record_saved(saved);
-                app.state.tabs.saved();
+                app.lifecycle.acknowledge_recovery();
+                app.state.tabs.apply_saved(saved);
                 match packed {
                     Some(PackedBackup::Ready {
                         config,
@@ -196,7 +207,7 @@ impl BackgroundTask<NotepadApp> for SaveNotesTask {
                 }
             }
             Ok(SaveOutput::Failed(saved, error)) => {
-                app.state.tabs.record_saved(saved);
+                app.state.tabs.apply_saved(saved);
                 app.fail(format!("Could not save all notes locally. {error}"), true);
             }
             Err(error) => {

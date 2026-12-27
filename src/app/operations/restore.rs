@@ -1,6 +1,6 @@
 use eframe::egui;
 
-use crate::app::{AppMode, NotepadApp};
+use crate::app::{lifecycle::RestoreOutcome, NotepadApp};
 use crate::backups::{Backup, PreparedRestore};
 use crate::error::AppError;
 use crate::state::{
@@ -9,16 +9,16 @@ use crate::state::{
     tab::Tab,
     tabs::{SavedNotes, Tabs},
 };
-use crate::tasks::{BackgroundTask, TaskError};
+use crate::tasks::{BackgroundTask, ResourceAccess, TaskError};
 
 use super::AppResource;
 
-pub(in crate::app) struct DownloadBackupTask {
+pub(super) struct DownloadBackupTask {
     config: Config,
 }
 
 impl DownloadBackupTask {
-    pub(in crate::app) fn new(config: Config) -> Self {
+    pub(super) fn new(config: Config) -> Self {
         Self { config }
     }
 }
@@ -40,8 +40,8 @@ impl BackgroundTask<NotepadApp> for DownloadBackupTask {
         false
     }
 
-    fn resources(&self) -> Vec<AppResource> {
-        vec![AppResource::RemoteBackup]
+    fn resources(&self) -> Vec<ResourceAccess<AppResource>> {
+        vec![ResourceAccess::Exclusive(AppResource::RemoteBackup)]
     }
 
     fn prepare(
@@ -49,7 +49,8 @@ impl BackgroundTask<NotepadApp> for DownloadBackupTask {
         app: &mut NotepadApp,
         _ctx: &egui::Context,
     ) -> Option<(Self::Input, Self::State)> {
-        if app.mode != AppMode::Restoring {
+        if !app.lifecycle.allows_restore_continue() {
+            app.lifecycle.finish_restore(RestoreOutcome::Failed);
             return None;
         }
         Some((self.config, ()))
@@ -66,20 +67,20 @@ impl BackgroundTask<NotepadApp> for DownloadBackupTask {
         ctx: &egui::Context,
         result: Result<Self::Output, TaskError>,
     ) {
-        if app.mode != AppMode::Restoring {
+        if !app.lifecycle.allows_restore_continue() {
+            app.lifecycle.finish_restore(RestoreOutcome::Failed);
             return;
         }
         match result {
             Ok(Ok(prepared)) => {
-                let notes = app.all_notes_resources();
-                app.spawn(ctx, ApplyRestoreTask::new(prepared, notes));
+                app.spawn(ctx, ApplyRestoreTask::new(prepared));
             }
             Ok(Err(error)) => {
-                app.mode = AppMode::Normal;
+                app.lifecycle.finish_restore(RestoreOutcome::Failed);
                 app.show_error(format!("Could not download or prepare the backup. {error}"));
             }
             Err(error) => {
-                app.mode = AppMode::Normal;
+                app.lifecycle.finish_restore(RestoreOutcome::Failed);
                 let error = AppError::from(error);
                 app.show_error(format!("Could not download or prepare the backup. {error}"));
             }
@@ -89,15 +90,11 @@ impl BackgroundTask<NotepadApp> for DownloadBackupTask {
 
 struct ApplyRestoreTask {
     prepared: PreparedRestore,
-    resources: Vec<AppResource>,
 }
 
 impl ApplyRestoreTask {
-    fn new(prepared: PreparedRestore, resources: Vec<AppResource>) -> Self {
-        Self {
-            prepared,
-            resources,
-        }
+    fn new(prepared: PreparedRestore) -> Self {
+        Self { prepared }
     }
 }
 
@@ -123,8 +120,8 @@ impl BackgroundTask<NotepadApp> for ApplyRestoreTask {
         true
     }
 
-    fn resources(&self) -> Vec<AppResource> {
-        self.resources.clone()
+    fn resources(&self) -> Vec<ResourceAccess<AppResource>> {
+        vec![ResourceAccess::Exclusive(AppResource::Tabs)]
     }
 
     fn prepare(
@@ -132,7 +129,8 @@ impl BackgroundTask<NotepadApp> for ApplyRestoreTask {
         app: &mut NotepadApp,
         _ctx: &egui::Context,
     ) -> Option<(Self::Input, Self::State)> {
-        if app.mode != AppMode::Restoring {
+        if !app.lifecycle.allows_restore_continue() {
+            app.lifecycle.finish_restore(RestoreOutcome::Failed);
             return None;
         }
         Some(((app.state.tabs.clone(), self.prepared), ()))
@@ -158,20 +156,15 @@ impl BackgroundTask<NotepadApp> for ApplyRestoreTask {
     ) {
         match result {
             Ok(ApplyRestoreOutput::SaveFailed(saved, error)) => {
-                if app.mode == AppMode::Restoring {
-                    app.mode = AppMode::Normal;
-                }
-                app.state.tabs.record_saved(saved);
+                app.lifecycle.finish_restore(RestoreOutcome::Failed);
+                app.state.tabs.apply_saved(saved);
                 app.fail(format!("Could not save all notes locally. {error}"), true);
             }
             Ok(ApplyRestoreOutput::Published(saved, result)) => {
-                app.state.tabs.record_saved(saved);
-                app.state.tabs.saved();
+                app.state.tabs.apply_saved(saved);
                 match result {
                     Ok(tabs) => {
-                        if app.mode == AppMode::Restoring {
-                            app.mode = AppMode::Normal;
-                        }
+                        app.lifecycle.finish_restore(RestoreOutcome::Published);
                         app.state.tabs.merge_restored(tabs);
                         app.state.config.last_backup = None;
                         let _ = app.state.config.save();
@@ -180,22 +173,28 @@ impl BackgroundTask<NotepadApp> for ApplyRestoreTask {
                         app.set_notice("Backup restored");
                     }
                     Err(error) => {
-                        if matches!(error, AppError::RestoreRollbackFailed { .. }) {
-                            app.mode = AppMode::RecoveryRequired;
+                        let rollback_failed =
+                            matches!(error, AppError::RestoreRollbackFailed { .. });
+                        app.lifecycle.finish_restore(if rollback_failed {
+                            RestoreOutcome::RollbackFailed
                         } else {
-                            app.mode = AppMode::Normal;
+                            RestoreOutcome::Failed
+                        });
+                        if rollback_failed {
+                            if app.has_exit_confirm() {
+                                app.confirm_dialog = None;
+                            }
+                            if !app.lifecycle.is_force_exiting() {
+                                app.show_error(format!("Could not restore the backup. {error}"));
+                            }
+                        } else {
+                            app.fail(format!("Could not restore the backup. {error}"), true);
                         }
-                        if app.has_exit_confirm() {
-                            app.confirm_dialog = None;
-                        }
-                        app.show_error(format!("Could not restore the backup. {error}"));
                     }
                 }
             }
             Err(error) => {
-                if app.mode == AppMode::Restoring {
-                    app.mode = AppMode::Normal;
-                }
+                app.lifecycle.finish_restore(RestoreOutcome::Failed);
                 let error = AppError::from(error);
                 app.fail(format!("Could not apply the restored backup. {error}"), true);
             }

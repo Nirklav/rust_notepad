@@ -1,6 +1,6 @@
 use eframe::egui;
 
-use crate::app::{AppMode, NotepadApp};
+use crate::app::NotepadApp;
 use crate::backups::{Backup, BackupArchive};
 use crate::error::AppError;
 use crate::hash::Fingerprint;
@@ -8,13 +8,13 @@ use crate::state::{
     config::{self, BackupStamp, Config},
     tabs::TabsRevision,
 };
-use crate::tasks::{BackgroundTask, TaskError};
+use crate::tasks::{BackgroundTask, ResourceAccess, TaskError};
 
 use super::AppResource;
 
 const BACKUP_UPLOAD_AUTO_KEY: &str = "backup-upload-auto";
 
-pub(in crate::app) struct UploadBackupTask {
+pub(super) struct UploadBackupTask {
     config: Config,
     archive: BackupArchive,
     fingerprint: Fingerprint,
@@ -23,7 +23,7 @@ pub(in crate::app) struct UploadBackupTask {
 }
 
 impl UploadBackupTask {
-    pub(in crate::app) fn new(
+    pub(super) fn new(
         config: Config,
         archive: BackupArchive,
         fingerprint: Fingerprint,
@@ -40,7 +40,7 @@ impl UploadBackupTask {
     }
 }
 
-pub(in crate::app) struct UploadState {
+pub(super) struct UploadState {
     folder: String,
     file: String,
     fingerprint: Fingerprint,
@@ -64,8 +64,8 @@ impl BackgroundTask<NotepadApp> for UploadBackupTask {
         true
     }
 
-    fn resources(&self) -> Vec<AppResource> {
-        vec![AppResource::RemoteBackup]
+    fn resources(&self) -> Vec<ResourceAccess<AppResource>> {
+        vec![ResourceAccess::Exclusive(AppResource::RemoteBackup)]
     }
 
     fn dedup_key(&self) -> Option<&'static str> {
@@ -77,9 +77,7 @@ impl BackgroundTask<NotepadApp> for UploadBackupTask {
         app: &mut NotepadApp,
         _ctx: &egui::Context,
     ) -> Option<(Self::Input, Self::State)> {
-        if app.has_exit_confirm()
-            || matches!(app.mode, AppMode::RecoveryRequired | AppMode::ForceExiting)
-        {
+        if !app.lifecycle.allows_upload_prepare(app.has_exit_confirm()) {
             return None;
         }
         if self.dedup_key.is_some() {

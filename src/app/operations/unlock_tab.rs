@@ -3,16 +3,16 @@ use eframe::egui;
 use crate::app::{editor, NotepadApp};
 use crate::error::AppError;
 use crate::state::{tab::Tab, tab_content::TabContent};
-use crate::tasks::{BackgroundTask, TaskError};
+use crate::tasks::{BackgroundTask, ResourceAccess, TaskError};
 
 use super::AppResource;
 
-pub(in crate::app) struct UnlockTabTask {
+pub(super) struct UnlockTabTask {
     key: u64,
 }
 
 impl UnlockTabTask {
-    pub(in crate::app) fn new(key: u64) -> Self {
+    pub(super) fn new(key: u64) -> Self {
         Self { key }
     }
 }
@@ -34,8 +34,11 @@ impl BackgroundTask<NotepadApp> for UnlockTabTask {
         false
     }
 
-    fn resources(&self) -> Vec<AppResource> {
-        vec![AppResource::Tab(self.key)]
+    fn resources(&self) -> Vec<ResourceAccess<AppResource>> {
+        vec![
+            ResourceAccess::Shared(AppResource::Tabs),
+            ResourceAccess::Exclusive(AppResource::Tab(self.key)),
+        ]
     }
 
     fn prepare(

@@ -244,6 +244,60 @@ impl From<TaskError> for AppError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ResourceAccess<R> {
+    Shared(R),
+    Exclusive(R),
+}
+
+impl<R> ResourceAccess<R> {
+    pub fn resource(&self) -> &R {
+        match self {
+            Self::Shared(resource) | Self::Exclusive(resource) => resource,
+        }
+    }
+
+    pub fn is_exclusive(&self) -> bool {
+        matches!(self, Self::Exclusive(_))
+    }
+}
+
+struct ResourceLocks<'a, R> {
+    shared: HashSet<&'a R>,
+    exclusive: HashSet<&'a R>,
+}
+
+impl<'a, R: Eq + Hash> ResourceLocks<'a, R> {
+    fn new() -> Self {
+        Self {
+            shared: HashSet::new(),
+            exclusive: HashSet::new(),
+        }
+    }
+
+    fn extend(&mut self, accesses: &'a [ResourceAccess<R>]) {
+        for access in accesses {
+            match access {
+                ResourceAccess::Shared(res) => {
+                    self.shared.insert(res);
+                }
+                ResourceAccess::Exclusive(res) => {
+                    self.exclusive.insert(res);
+                }
+            }
+        }
+    }
+
+    fn conflicts(&self, accesses: &[ResourceAccess<R>]) -> bool {
+        accesses.iter().any(|access| match access {
+            ResourceAccess::Shared(res) => self.exclusive.contains(res),
+            ResourceAccess::Exclusive(res) => {
+                self.exclusive.contains(res) || self.shared.contains(res)
+            }
+        })
+    }
+}
+
 pub trait BackgroundTask<A: HasTaskRunner>: Sized + 'static {
     type Input: Send + 'static;
     type State: 'static;
@@ -261,7 +315,7 @@ pub trait BackgroundTask<A: HasTaskRunner>: Sized + 'static {
         false
     }
 
-    fn resources(&self) -> Vec<A::Resource> {
+    fn resources(&self) -> Vec<ResourceAccess<A::Resource>> {
         Vec::new()
     }
 
@@ -291,7 +345,7 @@ struct ActiveTask<R> {
     state: Box<dyn Any>,
     status: &'static str,
     important: bool,
-    resources: Vec<R>,
+    resources: Vec<ResourceAccess<R>>,
 }
 
 type TaskStarter<A> = Box<dyn FnOnce(&mut A, &egui::Context)>;
@@ -299,7 +353,7 @@ type TaskStarter<A> = Box<dyn FnOnce(&mut A, &egui::Context)>;
 struct PendingTask<A, R> {
     status: &'static str,
     important: bool,
-    resources: Vec<R>,
+    resources: Vec<ResourceAccess<R>>,
     dedup_key: Option<&'static str>,
     starter: TaskStarter<A>,
 }
@@ -346,26 +400,24 @@ impl<A: 'static, R: Eq + Hash + Clone + 'static> TaskRunner<A, R> {
     pub fn is_resource_busy(&self, resource: &R) -> bool {
         self.active
             .values()
-            .any(|task| task.resources.contains(resource))
-            || self
-                .pending
-                .iter()
-                .any(|task| task.resources.contains(resource))
+            .any(|task| task.resources.iter().any(|access| access.resource() == resource))
+            || self.pending.iter().any(|task| {
+                task.resources
+                    .iter()
+                    .any(|access| access.resource() == resource)
+            })
     }
 
-    pub fn has_exact_resources(&self, resources: &[R]) -> bool {
-        let target: HashSet<&R> = resources.iter().collect();
-        let matches = |task_resources: &[R]| {
-            let set: HashSet<&R> = task_resources.iter().collect();
-            set == target
-        };
-        self.active
-            .values()
-            .any(|task| matches(&task.resources))
-            || self
-                .pending
+    pub fn is_resource_exclusive(&self, resource: &R) -> bool {
+        self.active.values().any(|task| {
+            task.resources
                 .iter()
-                .any(|task| matches(&task.resources))
+                .any(|access| access.is_exclusive() && access.resource() == resource)
+        }) || self.pending.iter().any(|task| {
+            task.resources
+                .iter()
+                .any(|access| access.is_exclusive() && access.resource() == resource)
+        })
     }
 
     pub fn statuses(&self) -> Vec<TaskStatus> {
@@ -411,7 +463,7 @@ impl<A: 'static, R: Eq + Hash + Clone + 'static> TaskRunner<A, R> {
         state: S,
         status: &'static str,
         important: bool,
-        resources: Vec<R>,
+        resources: Vec<ResourceAccess<R>>,
     ) {
         self.active_order.push(id);
         self.active.insert(
@@ -437,8 +489,15 @@ impl<A: 'static, R: Eq + Hash + Clone + 'static> TaskRunner<A, R> {
         }
     }
 
-    fn can_start_now(&self, resources: &[R]) -> bool {
-        resources.iter().all(|res| !self.is_resource_busy(res))
+    fn can_start_now(&self, resources: &[ResourceAccess<R>]) -> bool {
+        let mut blocked = ResourceLocks::new();
+        for task in self.active.values() {
+            blocked.extend(&task.resources);
+        }
+        for task in &self.pending {
+            blocked.extend(&task.resources);
+        }
+        !blocked.conflicts(resources)
     }
 }
 
@@ -449,7 +508,12 @@ pub fn drain_ui_queue<A: HasTaskRunner>(app: &mut A, ctx: &egui::Context) {
     }
 }
 
-fn start_task_now<A, T>(app: &mut A, ctx: &egui::Context, task: T) -> bool
+fn start_task_now<A, T>(
+    app: &mut A,
+    ctx: &egui::Context,
+    task: T,
+    resources: Vec<ResourceAccess<A::Resource>>,
+) -> bool
 where
     A: HasTaskRunner,
     T: BackgroundTask<A>,
@@ -457,7 +521,6 @@ where
     let name = task.name();
     let status = task.status();
     let important = task.important();
-    let resources = task.resources();
     let Some((input, state)) = task.prepare(app, ctx) else {
         return false;
     };
@@ -485,7 +548,6 @@ where
             .insert(id, state, status, important, resources),
         Err(error) => {
             T::finish(state, app, ctx, Err(TaskError::Spawn(error)));
-            pump_pending_tasks(app, ctx);
         }
     }
     true
@@ -495,20 +557,18 @@ fn pump_pending_tasks<A: HasTaskRunner>(app: &mut A, ctx: &egui::Context) {
     loop {
         let next_index = {
             let runner = app.task_runner_mut();
-            let mut blocked: HashSet<&A::Resource> = runner
-                .active
-                .values()
-                .flat_map(|task| task.resources.iter())
-                .collect();
+            let mut blocked = ResourceLocks::new();
+            for task in runner.active.values() {
+                blocked.extend(&task.resources);
+            }
 
             let mut found = None;
             for (idx, pending) in runner.pending.iter().enumerate() {
-                let conflicts = pending.resources.iter().any(|res| blocked.contains(res));
-                if !conflicts {
+                if !blocked.conflicts(&pending.resources) {
                     found = Some(idx);
                     break;
                 }
-                blocked.extend(pending.resources.iter());
+                blocked.extend(&pending.resources);
             }
             found
         };
@@ -542,28 +602,26 @@ where
         })
         .is_some();
 
-    if app.task_runner_mut().can_start_now(&resources) {
-        let started = start_task_now(app, ctx, task);
-        if replaced {
-            pump_pending_tasks(app, ctx);
-        }
-        return started;
+    if replaced {
+        pump_pending_tasks(app, ctx);
     }
 
+    if app.task_runner_mut().can_start_now(&resources) {
+        return start_task_now(app, ctx, task, resources);
+    }
+
+    let pending_resources = resources.clone();
     let pending = PendingTask {
         status: task.status(),
         important: task.important(),
-        resources,
+        resources: pending_resources,
         dedup_key,
         starter: Box::new(move |app, ctx| {
-            start_task_now(app, ctx, task);
+            start_task_now(app, ctx, task, resources);
         }),
     };
 
     app.task_runner_mut().pending.push_back(pending);
-    if replaced {
-        pump_pending_tasks(app, ctx);
-    }
     true
 }
 
@@ -943,7 +1001,7 @@ mod tests {
         label: &'static str,
         status: &'static str,
         important: bool,
-        resources: Vec<TestResource>,
+        resources: Vec<ResourceAccess<TestResource>>,
         dedup_key: Option<&'static str>,
         gate: Option<mpsc::Receiver<()>>,
     }
@@ -961,7 +1019,7 @@ mod tests {
             self.important
         }
 
-        fn resources(&self) -> Vec<TestResource> {
+        fn resources(&self) -> Vec<ResourceAccess<TestResource>> {
             self.resources.clone()
         }
 
@@ -1008,12 +1066,15 @@ mod tests {
                 label: "file1",
                 status: "Locking file 1",
                 important: true,
-                resources: vec![TestResource::File(1)],
+                resources: vec![
+                    ResourceAccess::Shared(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::File(1)),
+                ],
                 dedup_key: None,
                 gate: Some(rx1),
             },
         );
-        // Composite task holding Dir + File(1) + File(2) conflicts with File(1) -> queued.
+        // Exclusive Dir conflicts with Shared Dir -> queued.
         spawn_task(
             &mut app,
             &ctx,
@@ -1021,7 +1082,7 @@ mod tests {
                 label: "all",
                 status: "Saving all",
                 important: true,
-                resources: vec![TestResource::Dir, TestResource::File(1), TestResource::File(2)],
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
                 dedup_key: Some("save"),
                 gate: None,
             },
@@ -1035,12 +1096,12 @@ mod tests {
                 label: "remote",
                 status: "Downloading",
                 important: false,
-                resources: vec![TestResource::Remote],
+                resources: vec![ResourceAccess::Exclusive(TestResource::Remote)],
                 dedup_key: None,
                 gate: Some(rx_remote),
             },
         );
-        // File(2) conflicts with queued `all` -> must wait behind `all` (no starvation).
+        // Shared Dir + File(2) conflicts with queued Exclusive Dir -> must wait behind `all` (no writer starvation).
         spawn_task(
             &mut app,
             &ctx,
@@ -1048,7 +1109,10 @@ mod tests {
                 label: "file2",
                 status: "Locking file 2",
                 important: false,
-                resources: vec![TestResource::File(2)],
+                resources: vec![
+                    ResourceAccess::Shared(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::File(2)),
+                ],
                 dedup_key: None,
                 gate: None,
             },
@@ -1056,9 +1120,10 @@ mod tests {
 
         assert_eq!(app.events, vec!["start:file1", "start:remote"]);
         assert!(app.runner.has_important());
-        assert!(app.runner.has_exact_resources(&[TestResource::File(2)]));
-        assert!(app.runner.has_exact_resources(&[TestResource::File(1)]));
-        assert!(!app.runner.has_exact_resources(&[TestResource::Dir]));
+        assert!(app.runner.is_resource_busy(&TestResource::File(1)));
+        assert!(app.runner.is_resource_busy(&TestResource::File(2)));
+        assert!(app.runner.is_resource_busy(&TestResource::Dir));
+        assert!(app.runner.is_resource_exclusive(&TestResource::Dir));
         assert_eq!(
             app.runner.statuses(),
             vec![
@@ -1111,7 +1176,7 @@ mod tests {
                 label: "save-1",
                 status: "Saving 1",
                 important: true,
-                resources: vec![TestResource::Dir],
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
                 dedup_key: Some("save"),
                 gate: Some(rx),
             },
@@ -1123,7 +1188,10 @@ mod tests {
                 label: "backup-1",
                 status: "Backup 1",
                 important: true,
-                resources: vec![TestResource::Dir, TestResource::Remote],
+                resources: vec![
+                    ResourceAccess::Exclusive(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::Remote),
+                ],
                 dedup_key: Some("backup"),
                 gate: None,
             },
@@ -1137,7 +1205,7 @@ mod tests {
                 label: "save-2",
                 status: "Saving 2",
                 important: true,
-                resources: vec![TestResource::Dir],
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
                 dedup_key: Some("save"),
                 gate: None,
             },
@@ -1149,7 +1217,10 @@ mod tests {
                 label: "backup-2",
                 status: "Backup 2",
                 important: true,
-                resources: vec![TestResource::Dir, TestResource::Remote],
+                resources: vec![
+                    ResourceAccess::Exclusive(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::Remote),
+                ],
                 dedup_key: Some("backup"),
                 gate: None,
             },
@@ -1176,6 +1247,325 @@ mod tests {
                 "start:backup-2",
                 "finish:backup-2",
             ]
+        );
+    }
+
+    #[test]
+    fn shared_accesses_run_in_parallel_and_block_exclusive_until_all_finish() {
+        let (mut app, handle) = ResourceApp::new();
+        let ctx = egui::Context::default();
+        handle.attach(ctx.clone());
+
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "file1",
+                status: "Unlocking 1",
+                important: false,
+                resources: vec![
+                    ResourceAccess::Shared(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::File(1)),
+                ],
+                dedup_key: None,
+                gate: Some(rx1),
+            },
+        );
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "file2",
+                status: "Unlocking 2",
+                important: false,
+                resources: vec![
+                    ResourceAccess::Shared(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::File(2)),
+                ],
+                dedup_key: None,
+                gate: Some(rx2),
+            },
+        );
+
+        // Both shared-Dir tasks on different files start immediately in parallel.
+        assert_eq!(app.events, vec!["start:file1", "start:file2"]);
+        assert!(app.runner.is_resource_busy(&TestResource::Dir));
+        assert!(!app.runner.is_resource_exclusive(&TestResource::Dir));
+
+        // Exclusive Dir waits for both shared tasks.
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "save",
+                status: "Saving",
+                important: true,
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
+                dedup_key: None,
+                gate: None,
+            },
+        );
+        assert!(app.runner.is_resource_exclusive(&TestResource::Dir));
+        assert_eq!(app.events, vec!["start:file1", "start:file2"]);
+
+        tx1.send(()).unwrap();
+        app.pump_until(&ctx, |app| app.events.iter().any(|e| e == "finish:file1"));
+        assert!(!app.events.iter().any(|e| e == "start:save"));
+
+        tx2.send(()).unwrap();
+        app.pump_until(&ctx, |app| !app.runner.has_active());
+        let pos = |event: &str| app.events.iter().position(|e| e == event).unwrap();
+        assert!(pos("finish:file1") < pos("start:save"));
+        assert!(pos("finish:file2") < pos("start:save"));
+    }
+
+    #[test]
+    fn wakes_multiple_queued_shared_tasks_in_parallel_and_prevents_reader_starvation() {
+        let (mut app, handle) = ResourceApp::new();
+        let ctx = egui::Context::default();
+        handle.attach(ctx.clone());
+
+        let (tx_save1, rx_save1) = mpsc::channel();
+        let (tx_f1, rx_f1) = mpsc::channel();
+        let (tx_f2, rx_f2) = mpsc::channel();
+
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "save1",
+                status: "Saving 1",
+                important: true,
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
+                dedup_key: None,
+                gate: Some(rx_save1),
+            },
+        );
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "file1",
+                status: "Unlocking 1",
+                important: false,
+                resources: vec![
+                    ResourceAccess::Shared(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::File(1)),
+                ],
+                dedup_key: None,
+                gate: Some(rx_f1),
+            },
+        );
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "file2",
+                status: "Unlocking 2",
+                important: false,
+                resources: vec![
+                    ResourceAccess::Shared(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::File(2)),
+                ],
+                dedup_key: None,
+                gate: Some(rx_f2),
+            },
+        );
+        // Second exclusive arrives behind queued shared tasks -> must not starve them.
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "save2",
+                status: "Saving 2",
+                important: true,
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
+                dedup_key: None,
+                gate: None,
+            },
+        );
+
+        assert_eq!(app.events, vec!["start:save1"]);
+
+        tx_save1.send(()).unwrap();
+        app.pump_until(&ctx, |app| {
+            app.events.iter().any(|e| e == "start:file1")
+                && app.events.iter().any(|e| e == "start:file2")
+        });
+        assert!(!app.events.iter().any(|e| e == "start:save2"));
+
+        tx_f1.send(()).unwrap();
+        tx_f2.send(()).unwrap();
+        app.pump_until(&ctx, |app| !app.runner.has_active());
+
+        let pos = |event: &str| app.events.iter().position(|e| e == event).unwrap();
+        assert!(pos("finish:save1") < pos("start:file1"));
+        assert!(pos("finish:save1") < pos("start:file2"));
+        assert!(pos("finish:file1") < pos("start:save2"));
+        assert!(pos("finish:file2") < pos("start:save2"));
+    }
+
+    #[test]
+    fn dedup_replacement_unblocks_waiting_shared_task_before_requeued_exclusive() {
+        let (mut app, handle) = ResourceApp::new();
+        let ctx = egui::Context::default();
+        handle.attach(ctx.clone());
+
+        let (tx_f1, rx_f1) = mpsc::channel();
+        let (tx_f2, rx_f2) = mpsc::channel();
+
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "file1",
+                status: "Unlocking 1",
+                important: false,
+                resources: vec![
+                    ResourceAccess::Shared(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::File(1)),
+                ],
+                dedup_key: None,
+                gate: Some(rx_f1),
+            },
+        );
+        // Queued exclusive blocks subsequent shared file2.
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "save-1",
+                status: "Saving 1",
+                important: true,
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
+                dedup_key: Some("save"),
+                gate: None,
+            },
+        );
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "file2",
+                status: "Unlocking 2",
+                important: false,
+                resources: vec![
+                    ResourceAccess::Shared(TestResource::Dir),
+                    ResourceAccess::Exclusive(TestResource::File(2)),
+                ],
+                dedup_key: None,
+                gate: Some(rx_f2),
+            },
+        );
+        assert_eq!(app.events, vec!["start:file1"]);
+
+        // Replacing `save-1` moves it to the back, so `file2` can now start in parallel with `file1`.
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "save-2",
+                status: "Saving 2",
+                important: true,
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
+                dedup_key: Some("save"),
+                gate: None,
+            },
+        );
+        assert_eq!(app.events, vec!["start:file1", "start:file2"]);
+
+        tx_f1.send(()).unwrap();
+        tx_f2.send(()).unwrap();
+        app.pump_until(&ctx, |app| !app.runner.has_active());
+
+        let pos = |event: &str| app.events.iter().position(|e| e == event).unwrap();
+        assert!(pos("finish:file1") < pos("start:save-2"));
+        assert!(pos("finish:file2") < pos("start:save-2"));
+        assert!(!app.events.iter().any(|e| e == "start:save-1"));
+    }
+
+    struct CanceledResourceTask {
+        resources: Vec<ResourceAccess<TestResource>>,
+    }
+
+    impl BackgroundTask<ResourceApp> for CanceledResourceTask {
+        type Input = ();
+        type State = ();
+        type Output = ();
+
+        fn resources(&self) -> Vec<ResourceAccess<TestResource>> {
+            self.resources.clone()
+        }
+
+        fn prepare(
+            self,
+            app: &mut ResourceApp,
+            _ctx: &egui::Context,
+        ) -> Option<(Self::Input, Self::State)> {
+            app.events.push("canceled".into());
+            None
+        }
+
+        fn run(_input: Self::Input) -> Self::Output {
+            unreachable!()
+        }
+
+        fn finish(
+            _state: Self::State,
+            _app: &mut ResourceApp,
+            _ctx: &egui::Context,
+            _result: Result<Self::Output, TaskError>,
+        ) {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn canceled_queued_task_unblocks_subsequent_pending_tasks() {
+        let (mut app, handle) = ResourceApp::new();
+        let ctx = egui::Context::default();
+        handle.attach(ctx.clone());
+
+        let (tx, rx) = mpsc::channel();
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "first",
+                status: "First",
+                important: true,
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
+                dedup_key: None,
+                gate: Some(rx),
+            },
+        );
+        spawn_task(
+            &mut app,
+            &ctx,
+            CanceledResourceTask {
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
+            },
+        );
+        spawn_task(
+            &mut app,
+            &ctx,
+            GatedTask {
+                label: "third",
+                status: "Third",
+                important: false,
+                resources: vec![ResourceAccess::Exclusive(TestResource::Dir)],
+                dedup_key: None,
+                gate: None,
+            },
+        );
+
+        tx.send(()).unwrap();
+        app.pump_until(&ctx, |app| !app.runner.has_active());
+        assert_eq!(
+            app.events,
+            vec!["start:first", "finish:first", "canceled", "start:third", "finish:third"]
         );
     }
 }

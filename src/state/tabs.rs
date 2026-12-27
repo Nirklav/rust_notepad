@@ -7,7 +7,10 @@ use crate::error::AppError;
 use crate::state::tab::{SaveStamp, Tab};
 
 #[derive(Default)]
-pub(crate) struct SavedNotes(Vec<(u64, SaveStamp)>);
+pub(crate) struct SavedNotes {
+    stamps: Vec<(u64, SaveStamp)>,
+    removed: Vec<PathBuf>,
+}
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct TabsRevision {
@@ -106,33 +109,18 @@ impl Tabs {
         self.tabs.values().any(|tab| tab.name == name)
     }
 
-    pub fn add(
-        &mut self,
-        name: String,
-        password: Option<zeroize::Zeroizing<String>>,
-    ) -> Result<u64, AppError> {
-        for tab in self.tabs.values() {
-            if tab.name == name {
-                return Err(AppError::FileAlreadyExist)
-            }
-        }
-
+    pub(crate) fn insert_created(&mut self, mut tab: Tab) -> u64 {
         self.rev += 1;
-        let tab = Tab::new(self.rev, name, password)?;
+        tab.id = self.rev;
         let id = tab.id;
         self.tabs.insert(id, tab);
-
-        Ok(id)
+        id
     }
 
-    pub fn remove(&mut self, key: u64) -> Result<(), AppError> {
-        let tab = self.tabs.get(&key).ok_or(AppError::internal("The note is already closed"))?;
-        let path = tab.remove()?;
-
+    pub(crate) fn commit_removed(&mut self, key: u64, staged_path: PathBuf) {
         self.tabs.remove(&key);
-        self.to_remove.push(path);
+        self.to_remove.push(staged_path);
         self.rev += 1;
-        Ok(())
     }
 
     #[cfg(test)]
@@ -140,9 +128,7 @@ impl Tabs {
         let tab = self.tabs.get(&key).ok_or(AppError::internal("The note is already closed"))?;
         let path = tab.remove_in(dir)?;
 
-        self.tabs.remove(&key);
-        self.to_remove.push(path);
-        self.rev += 1;
+        self.commit_removed(key, path);
         Ok(())
     }
 
@@ -164,16 +150,15 @@ impl Tabs {
         self.rev == other.rev && self.tabs == other.tabs
     }
 
-    pub(crate) fn saved(&mut self) {
-        self.to_remove.clear();
-    }
-
-    pub(crate) fn record_saved(&mut self, saved: SavedNotes) {
-        for (id, stamp) in saved.0 {
+    pub(crate) fn apply_saved(&mut self, saved: SavedNotes) {
+        for (id, stamp) in saved.stamps {
             if let Some(tab) = self.tabs.get_mut(&id) {
                 // The editor may have changed the text after the worker took its snapshot.
                 tab.record_saved(stamp);
             }
+        }
+        if !saved.removed.is_empty() {
+            self.to_remove.retain(|path| !saved.removed.contains(path));
         }
     }
 
@@ -200,15 +185,17 @@ impl Tabs {
             // Phase 2: atomically replace each destination file.
             for (id, save) in staged {
                 if let Some(stamp) = save.commit()? {
-                    saved.0.push((id, stamp));
+                    saved.stamps.push((id, stamp));
                 }
             }
 
             // Phase 3: remove files staged for deletion.
             for path in &self.to_remove {
                 match fs::remove_file(path) {
-                    Ok(()) => (),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                    Ok(()) => saved.removed.push(path.clone()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        saved.removed.push(path.clone());
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -280,7 +267,8 @@ mod tests {
 
         let (saved, result) = tabs.save_to(&dir.0);
         assert!(result.is_err());
-        assert!(saved.0.is_empty());
+        assert!(saved.stamps.is_empty());
+        assert!(saved.removed.is_empty());
         // First note must remain untouched on disk because staging failed before commit.
         assert_eq!(fs::read_to_string(&first_path).unwrap(), "original first");
 
@@ -291,5 +279,61 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
+    }
+
+    #[test]
+    fn apply_saved_retains_unremoved_deletes_on_partial_phase3_failure() {
+        let dir = TestDir::new();
+        let kept_path = dir.0.join("kept.txt");
+        let del1_path = dir.0.join("del1.txt");
+        let del2_dir = dir.0.join("del2-as-dir");
+        fs::write(&kept_path, "before").unwrap();
+        fs::write(&del1_path, "gone").unwrap();
+        fs::create_dir(&del2_dir).unwrap();
+
+        let mut tabs = Tabs::load_from(&dir.0).unwrap();
+        let kept_id = tabs
+            .keys()
+            .into_iter()
+            .find(|&id| tabs.get(id).name == "kept")
+            .unwrap();
+        let del1_id = tabs
+            .keys()
+            .into_iter()
+            .find(|&id| tabs.get(id).name == "del1")
+            .unwrap();
+        tabs.get_mut(kept_id).content = TabContent::Clear {
+            text: NoteText::from("after"),
+        };
+        tabs.remove_in(del1_id, &dir.0).unwrap();
+        // Second staged delete points to a directory so fs::remove_file fails in Phase 3.
+        tabs.to_remove.push(del2_dir.clone());
+
+        let (saved, result) = tabs.save_to(&dir.0);
+        assert!(result.is_err());
+        assert_eq!(saved.removed.len(), 1);
+        tabs.apply_saved(saved);
+
+        assert_eq!(fs::read_to_string(&kept_path).unwrap(), "after");
+        assert_eq!(tabs.to_remove, vec![del2_dir]);
+    }
+
+    #[test]
+    fn insert_created_and_commit_removed_advance_revision() {
+        let dir = TestDir::new();
+        let mut tabs = Tabs::load_from(&dir.0).unwrap();
+        let rev0 = tabs.revision();
+
+        let tab = Tab::new_in(0, "created".to_string(), None, &dir.0).unwrap();
+        let id = tabs.insert_created(tab);
+        let rev1 = tabs.revision();
+        assert_ne!(rev0, rev1);
+        assert!(tabs.has_name("created"));
+
+        let staged = tabs.get(id).remove_in(&dir.0).unwrap();
+        tabs.commit_removed(id, staged);
+        let rev2 = tabs.revision();
+        assert_ne!(rev1, rev2);
+        assert!(!tabs.has_name("created"));
     }
 }

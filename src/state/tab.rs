@@ -183,7 +183,7 @@ impl Tab {
         }
     }
 
-    pub(super) fn file_name(&self) -> &str {
+    pub(crate) fn file_name(&self) -> &str {
         &self.filename
     }
 
@@ -262,13 +262,13 @@ impl Tab {
         }
     }
 
-    pub fn remove(&self) -> Result<PathBuf, AppError> {
+    pub(crate) fn remove_file(filename: &str) -> Result<PathBuf, AppError> {
         let dir = state::docs_path()?;
-        self.remove_in(&dir)
+        Self::remove_file_in(filename, &dir)
     }
 
-    pub(super) fn remove_in(&self, dir: &Path) -> Result<PathBuf, AppError> {
-        let path = dir.join(&self.filename);
+    fn remove_file_in(filename: &str, dir: &Path) -> Result<PathBuf, AppError> {
+        let path = dir.join(filename);
         let del_path = path.with_file_name(format!(
             "{DELETE_TEMP_PREFIX}{}{DELETE_TEMP_SUFFIX}",
             Uuid::new_v4()
@@ -277,6 +277,11 @@ impl Tab {
         fs::rename(&path, &del_path)?;
 
         Ok(del_path)
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove_in(&self, dir: &Path) -> Result<PathBuf, AppError> {
+        Self::remove_file_in(&self.filename, dir)
     }
 
     pub fn opened(&self) -> bool {
@@ -331,8 +336,7 @@ mod tests {
     fn save_all(tabs: &mut Tabs, dir: &TestDir) {
         let (saved, result) = tabs.save_to(&dir.0);
         result.unwrap();
-        tabs.record_saved(saved);
-        tabs.saved();
+        tabs.apply_saved(saved);
     }
 
     #[test]
@@ -355,7 +359,7 @@ mod tests {
             result,
             Err(AppError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
         ));
-        tabs.record_saved(saved);
+        tabs.apply_saved(saved);
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
 
         // A same-length external edit may leave the authenticated header untouched.
@@ -388,7 +392,7 @@ mod tests {
 
         let (saved, result) = snapshot.save_to(&dir.0);
         result.unwrap();
-        tabs.record_saved(saved);
+        tabs.apply_saved(saved);
         let first = fs::read(&path).unwrap();
         let mut reopened = Tab::load(1, &path).unwrap();
         unlock(&mut reopened, &path, "passphrase");
