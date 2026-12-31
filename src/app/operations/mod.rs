@@ -129,7 +129,6 @@ impl NotepadApp {
             ExitTransition::AlreadyExiting => (),
             ExitTransition::ConfirmRecoveryExit => {
                 self.modal = None;
-                self.info_messages.clear();
                 self.confirm_dialog = Some(ConfirmDialog {
                     title: "Exit Notepad",
                     message: "A previous backup restore failed to roll back cleanly. Exiting without saving preserves the recovery folder so you can restore your notes manually.".to_owned(),
@@ -149,6 +148,7 @@ impl NotepadApp {
     }
 
     pub(super) fn request_local_save_for_exit(&mut self, ctx: &egui::Context) {
+        self.lifecycle.confirm_local_exit();
         self.spawn(ctx, SaveNotesTask::manual());
     }
 

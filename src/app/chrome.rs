@@ -369,16 +369,16 @@ impl NotepadApp {
                 TabContent::Clear { text } => (
                     key,
                     "Plain text",
-                    false,
+                    None,
                     Some((text.line_count(), text.char_count())),
                 ),
                 TabContent::Opened { text, .. } => (
                     key,
                     "Encrypted (Unlocked)",
-                    can_lock_tab,
+                    Some(can_lock_tab),
                     Some((text.line_count(), text.char_count())),
                 ),
-                TabContent::Closed { .. } => (key, "Encrypted (Locked)", false, None),
+                TabContent::Closed { .. } => (key, "Encrypted (Locked)", None, None),
             })
         });
 
@@ -450,7 +450,7 @@ impl NotepadApp {
                             self.set_word_wrap(!self.state.config.word_wrap);
                         }
 
-                        if let Some((_, kind_label, can_lock, counts)) = active_meta {
+                        if let Some((_, kind_label, lock_enabled, counts)) = active_meta {
                             ui.label(
                                 egui::RichText::new("·")
                                     .small()
@@ -473,7 +473,7 @@ impl NotepadApp {
                                     .small()
                                     .color(palette.text_muted),
                             );
-                            if can_lock {
+                            if let Some(can_lock) = lock_enabled {
                                 ui.label(
                                     egui::RichText::new("·")
                                         .small()
@@ -481,7 +481,7 @@ impl NotepadApp {
                                 );
                                 if ui
                                     .add_enabled(
-                                        !editing_blocked,
+                                        !editing_blocked && can_lock,
                                         egui::Button::new(
                                             egui::RichText::new("Lock")
                                                 .small()

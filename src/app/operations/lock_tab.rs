@@ -68,7 +68,6 @@ impl BackgroundTask<NotepadApp> for LockTabTask {
     ) {
         match result {
             Ok(Ok(locked_tab)) => {
-                app.lifecycle.acknowledge_recovery();
                 if let Some(tab) = app.state.tabs.try_get_mut(key) {
                     tab.update(&locked_tab);
                 }

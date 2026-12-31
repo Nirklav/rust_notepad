@@ -85,6 +85,11 @@ impl BackgroundTask<NotepadApp> for UploadBackupTask {
             if app.state.config.last_backup.as_ref().is_some_and(|stamp| {
                 stamp.matches_target(&self.config) && stamp.fingerprint == expected
             }) {
+                if app.state.tabs.revision() == self.saved_rev {
+                    app.set_notice("All notes saved");
+                } else {
+                    app.set_notice("Saved earlier snapshot (unsaved edits remain)");
+                }
                 return None;
             }
         }

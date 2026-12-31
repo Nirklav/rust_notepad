@@ -182,27 +182,32 @@ impl BackgroundTask<NotepadApp> for SaveNotesTask {
             Ok(SaveOutput::Saved { saved, packed }) => {
                 app.lifecycle.acknowledge_recovery();
                 app.state.tabs.apply_saved(saved);
+                let saved_notice = if app.state.tabs.revision() == saved_rev {
+                    "All notes saved"
+                } else {
+                    "Saved earlier snapshot (unsaved edits remain)"
+                };
                 match packed {
                     Some(PackedBackup::Ready {
                         config,
                         archive,
                         fingerprint,
                         is_auto,
-                    }) => {
+                    }) if app.lifecycle.allows_upload_prepare(app.has_exit_confirm()) => {
                         app.spawn(
                             ctx,
                             UploadBackupTask::new(config, archive, fingerprint, saved_rev, is_auto),
                         );
                     }
-                    Some(PackedBackup::Failed(error)) => {
+                    Some(PackedBackup::Failed(error))
+                        if app.lifecycle.allows_upload_prepare(app.has_exit_confirm()) =>
+                    {
                         app.backup_failed(error);
                     }
-                    None => {
-                        if app.state.tabs.revision() == saved_rev {
-                            app.set_notice("All notes saved");
-                        } else {
-                            app.set_notice("Saved earlier snapshot (unsaved edits remain)");
-                        }
+                    Some(PackedBackup::Ready { .. })
+                    | Some(PackedBackup::Failed(_))
+                    | None => {
+                        app.set_notice(saved_notice);
                     }
                 }
             }

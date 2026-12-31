@@ -72,14 +72,13 @@ impl BackgroundTask<NotepadApp> for RemoveTabTask {
 
         match result {
             Ok(staged_path) => {
-                app.lifecycle.acknowledge_recovery();
                 app.state.tabs.commit_removed(key, staged_path);
                 app.editors.remove(&key);
                 editor::clear_last_focused_closed_tab(ctx, key);
                 app.ensure_active_tab();
             }
             Err(error) => {
-                app.fail(format!("Could not delete note: {error}"), true);
+                app.fail(format!("Could not delete note: {error}"), false);
             }
         }
     }

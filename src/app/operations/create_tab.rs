@@ -70,7 +70,7 @@ impl BackgroundTask<NotepadApp> for CreateTabTask {
                     return None;
                 }
             }
-            app.fail(message, true);
+            app.fail(message, false);
             return None;
         }
         Some(((self.name, self.password), self.modal_seq))
@@ -93,7 +93,6 @@ impl BackgroundTask<NotepadApp> for CreateTabTask {
 
         match result {
             Ok(tab) => {
-                app.lifecycle.acknowledge_recovery();
                 let id = app.state.tabs.insert_created(tab);
                 if matches!(
                     &app.modal,
@@ -110,7 +109,7 @@ impl BackgroundTask<NotepadApp> for CreateTabTask {
                         return;
                     }
                 }
-                app.fail(format!("Could not create note: {error}"), true);
+                app.fail(format!("Could not create note: {error}"), false);
             }
         }
     }

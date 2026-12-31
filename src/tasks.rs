@@ -621,6 +621,11 @@ where
         }),
     };
 
+    if let Some(key) = dedup_key {
+        app.task_runner_mut()
+            .pending
+            .retain(|entry| entry.dedup_key != Some(key));
+    }
     app.task_runner_mut().pending.push_back(pending);
     true
 }

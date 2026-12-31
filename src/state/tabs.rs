@@ -106,7 +106,17 @@ impl Tabs {
     }
 
     pub fn has_name(&self, name: &str) -> bool {
-        self.tabs.values().any(|tab| tab.name == name)
+        #[cfg(windows)]
+        {
+            let target = name.to_lowercase();
+            self.tabs
+                .values()
+                .any(|tab| tab.name.to_lowercase() == target)
+        }
+        #[cfg(not(windows))]
+        {
+            self.tabs.values().any(|tab| tab.name == name)
+        }
     }
 
     pub(crate) fn insert_created(&mut self, mut tab: Tab) -> u64 {

@@ -165,6 +165,9 @@ impl BackgroundTask<NotepadApp> for ApplyRestoreTask {
                 match result {
                     Ok(tabs) => {
                         app.lifecycle.finish_restore(RestoreOutcome::Published);
+                        if app.has_exit_confirm() {
+                            app.confirm_dialog = None;
+                        }
                         app.state.tabs.merge_restored(tabs);
                         app.state.config.last_backup = None;
                         let _ = app.state.config.save();
